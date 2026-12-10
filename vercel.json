@@ -1,4 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "outputDirectory": "frontend"
+  "rewrites": [
+    { "source": "/", "destination": "/frontend/index.html" },
+    { "source": "/app.js", "destination": "/frontend/app.js" }
+  ]
 }
