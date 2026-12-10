@@ -84,7 +84,7 @@ def init_db():
             c.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS settings (workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(workspace_id,key))")
             c.execute("CREATE TABLE IF NOT EXISTS stories (id BIGSERIAL PRIMARY KEY, workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, title TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'Long-form · 6–8 minutes', status TEXT NOT NULL DEFAULT 'Idea', sources TEXT NOT NULL DEFAULT '[]', script TEXT NOT NULL DEFAULT '', publish_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, voiceover_path TEXT NOT NULL DEFAULT '', video_path TEXT NOT NULL DEFAULT '', characters_json TEXT NOT NULL DEFAULT '[]', voice_style TEXT NOT NULL DEFAULT 'documentary')")
-            defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "false"}
+            defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "true"}
             for workspace in c.execute("SELECT id FROM workspaces").fetchall():
                 for key, value in defaults.items():
                     c.execute("INSERT INTO settings(workspace_id,key,value) VALUES(?,?,?) ON CONFLICT(workspace_id,key) DO NOTHING", (workspace["id"], key, value))
@@ -113,7 +113,7 @@ def init_db():
             c.execute("ALTER TABLE stories ADD COLUMN characters_json TEXT NOT NULL DEFAULT '[]'")
         if "voice_style" not in story_cols:
             c.execute("ALTER TABLE stories ADD COLUMN voice_style TEXT NOT NULL DEFAULT 'documentary'")
-        defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "false"}
+        defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "true"}
         for workspace in c.execute("SELECT id FROM workspaces").fetchall():
             for k, v in defaults.items():
                 c.execute("INSERT INTO settings(workspace_id,key,value) VALUES(?,?,?) ON CONFLICT(workspace_id,key) DO NOTHING", (workspace["id"],k,v))
@@ -308,7 +308,7 @@ class Handler(SimpleHTTPRequestHandler):
             with db() as c:
                 stories = [story_dict(r) for r in c.execute("SELECT * FROM stories WHERE workspace_id=? ORDER BY updated_at DESC", (identity["workspace_id"],))]
             profile = settings_dict(identity["workspace_id"])
-            return self.send_json({"me": {"email": identity["email"], "workspace": identity["workspace_name"], "role": identity["role"]}, "settings": profile, "onboarding_complete": profile.get("niche_selected") == "true", "stories": stories, "ai_enabled": bool(os.environ.get("OPENAI_API_KEY"))})
+            return self.send_json({"me": {"email": identity["email"], "workspace": identity["workspace_name"], "role": identity["role"]}, "settings": profile, "onboarding_complete": True, "stories": stories, "ai_enabled": bool(os.environ.get("OPENAI_API_KEY"))})
         if path == "/api/me":
             identity = self.session_user()
             if not identity: return self.send_json({"error": "Please sign in."}, 401)
@@ -399,7 +399,7 @@ class Handler(SimpleHTTPRequestHandler):
                         cur = c.execute(workspace_sql, (workspace_name,now))
                         ws = cur.fetchone()["id"] if is_postgres() else cur.lastrowid
                         c.execute("INSERT INTO memberships(workspace_id,user_id,role,created_at) VALUES(?,?, 'owner',?)", (ws,user_id,now))
-                        defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "false"}
+                        defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "true"}
                         c.executemany("INSERT INTO settings(workspace_id,key,value) VALUES(?,?,?)", [(ws,k,v) for k,v in defaults.items()])
                 except Exception as error:
                     is_duplicate = isinstance(error, sqlite3.IntegrityError) or error.__class__.__name__ in ("UniqueViolation", "IntegrityError")
