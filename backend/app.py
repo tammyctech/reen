@@ -377,6 +377,12 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": "Enter a valid email address."}, 400)
                 if len(password) < 8:
                     return self.send_json({"error": "Use a password with at least 8 characters."}, 400)
+                if not re.search(r"[A-Z]", password):
+                    return self.send_json({"error": "Include at least one uppercase letter in your password."}, 400)
+                if not re.search(r"[0-9]", password):
+                    return self.send_json({"error": "Include at least one number in your password."}, 400)
+                if not re.search(r"[^A-Za-z0-9\s]", password):
+                    return self.send_json({"error": "Include at least one special character in your password."}, 400)
                 if password != str(data.get("confirm_password", "")):
                     return self.send_json({"error": "The passwords do not match."}, 400)
                 now = datetime.now(timezone.utc).isoformat()
