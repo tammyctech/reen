@@ -351,8 +351,7 @@ class Handler(SimpleHTTPRequestHandler):
             suffix = "=" + state + "." + str(user_id) + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"
         return "reen_youtube_state" + suffix + secure
 
-    @staticmethod
-    def encrypt_youtube_token(token):
+    def encrypt_youtube_token(self, token):
         key = os.environ.get("TOKEN_ENCRYPTION_KEY")
         if not key:
             raise RuntimeError("YouTube token encryption is not configured. Add TOKEN_ENCRYPTION_KEY in Vercel.")
@@ -435,8 +434,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.redirect("/?youtube_error=connect_failed", {"Set-Cookie": clear_state})
         return self.redirect("/?youtube_connected=1", {"Set-Cookie": clear_state})
 
-    @staticmethod
-    def decrypt_youtube_token(token):
+    def decrypt_youtube_token(self, token):
         from cryptography.fernet import Fernet
         return Fernet(os.environ["TOKEN_ENCRYPTION_KEY"].encode()).decrypt(token.encode()).decode()
 
