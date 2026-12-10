@@ -79,9 +79,12 @@ def init_db():
             # Serialize cold-start schema creation across concurrent serverless instances.
             c.execute("SELECT pg_advisory_xact_lock(782314509127)")
             c.execute("CREATE TABLE IF NOT EXISTS users (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
+            c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT")
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique ON users(google_sub)")
             c.execute("CREATE TABLE IF NOT EXISTS workspaces (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS memberships (workspace_id BIGINT NOT NULL REFERENCES workspaces(id), user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('owner','admin','editor','viewer')), created_at TEXT NOT NULL, PRIMARY KEY(workspace_id,user_id))")
             c.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS youtube_channels (user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, channel_id TEXT NOT NULL, channel_title TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, expires_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS settings (workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(workspace_id,key))")
             c.execute("CREATE TABLE IF NOT EXISTS stories (id BIGSERIAL PRIMARY KEY, workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, title TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'Long-form · 6–8 minutes', status TEXT NOT NULL DEFAULT 'Idea', sources TEXT NOT NULL DEFAULT '[]', script TEXT NOT NULL DEFAULT '', publish_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, voiceover_path TEXT NOT NULL DEFAULT '', video_path TEXT NOT NULL DEFAULT '', characters_json TEXT NOT NULL DEFAULT '[]', voice_style TEXT NOT NULL DEFAULT 'documentary')")
             defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "true"}
@@ -90,9 +93,14 @@ def init_db():
                     c.execute("INSERT INTO settings(workspace_id,key,value) VALUES(?,?,?) ON CONFLICT(workspace_id,key) DO NOTHING", (workspace["id"], key, value))
             return
         c.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
+        user_cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+        if "google_sub" not in user_cols:
+            c.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique ON users(google_sub)")
         c.execute("CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS memberships (workspace_id INTEGER NOT NULL REFERENCES workspaces(id), user_id INTEGER NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK(role IN ('owner','admin','editor','viewer')), created_at TEXT NOT NULL, PRIMARY KEY(workspace_id,user_id))")
         c.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS youtube_channels (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, channel_id TEXT NOT NULL, channel_title TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, expires_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
         c.execute("INSERT OR IGNORE INTO workspaces(id,name,created_at) VALUES(1,'Legacy workspace',?)", (datetime.now(timezone.utc).isoformat(),))
         c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         cols = [r[1] for r in c.execute("PRAGMA table_info(settings)")]
@@ -252,7 +260,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         for key, value in (headers or {}).items():
-            self.send_header(key, value)
+            for header_value in value if isinstance(value, (list, tuple)) else (value,):
+                self.send_header(key, header_value)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -300,8 +309,279 @@ class Handler(SimpleHTTPRequestHandler):
         origin = self.headers.get("Origin")
         return not origin or urllib.parse.urlsplit(origin).netloc == self.headers.get("Host")
 
+    def redirect(self, location, headers=None):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        for key, value in (headers or {}).items():
+            for header_value in value if isinstance(value, (list, tuple)) else (value,):
+                self.send_header(key, header_value)
+        self.end_headers()
+
+    def google_redirect_uri(self):
+        configured = os.environ.get("GOOGLE_REDIRECT_URI")
+        if configured:
+            return configured
+        host = self.headers.get("Host", "")
+        if not host:
+            raise RuntimeError("Google sign-in could not determine this site's host.")
+        scheme = "https" if os.environ.get("VERCEL") or self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() == "https" else "http"
+        return scheme + "://" + host + "/api/auth/google/callback"
+
+    def google_state_cookie(self, state, clear=False):
+        secure = "; Secure" if os.environ.get("VERCEL") or os.environ.get("REEN_SECURE_COOKIE") == "1" else ""
+        if clear:
+            return "reen_google_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" + secure
+        return "reen_google_state=" + state + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=600" + secure
+
+    def youtube_redirect_uri(self):
+        configured = os.environ.get("GOOGLE_YOUTUBE_REDIRECT_URI")
+        if configured:
+            return configured
+        host = self.headers.get("Host", "")
+        if not host:
+            raise RuntimeError("YouTube authorization could not determine this site's host.")
+        scheme = "https" if os.environ.get("VERCEL") or self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() == "https" else "http"
+        return scheme + "://" + host + "/api/youtube/callback"
+
+    def youtube_state_cookie(self, state, user_id="", clear=False):
+        secure = "; Secure" if os.environ.get("VERCEL") or os.environ.get("REEN_SECURE_COOKIE") == "1" else ""
+        suffix = "=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" if clear else "=" + state + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"
+        if not clear:
+            suffix = "=" + state + "." + str(user_id) + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"
+        return "reen_youtube_state" + suffix + secure
+
+    @staticmethod
+    def encrypt_youtube_token(token):
+        key = os.environ.get("TOKEN_ENCRYPTION_KEY")
+        if not key:
+            raise RuntimeError("YouTube token encryption is not configured. Add TOKEN_ENCRYPTION_KEY in Vercel.")
+        from cryptography.fernet import Fernet
+        return Fernet(key.encode()).encrypt(token.encode()).decode()
+
+    def youtube_connect_start(self):
+        identity = self.session_user()
+        if not identity:
+            return self.redirect("/?auth_error=signin_required")
+        client_id = os.environ.get("GOOGLE_CLIENT_ID")
+        if not client_id or not os.environ.get("GOOGLE_CLIENT_SECRET") or not os.environ.get("TOKEN_ENCRYPTION_KEY"):
+            return self.redirect("/?youtube_error=not_configured")
+        try:
+            redirect_uri = self.youtube_redirect_uri()
+        except RuntimeError:
+            return self.redirect("/?youtube_error=not_configured")
+        state = secrets.token_urlsafe(32)
+        params = urllib.parse.urlencode({
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly",
+            "state": state,
+            "access_type": "offline",
+            "include_granted_scopes": "true",
+            "prompt": "consent",
+        })
+        return self.redirect("https://accounts.google.com/o/oauth2/v2/auth?" + params, {"Set-Cookie": self.youtube_state_cookie(state, identity["id"])})
+
+    def youtube_connect_callback(self):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        clear_state = self.youtube_state_cookie("", clear=True)
+        if query.get("error"):
+            return self.redirect("/?youtube_error=cancelled", {"Set-Cookie": clear_state})
+        cookie = http.cookies.SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except http.cookies.CookieError:
+            cookie = http.cookies.SimpleCookie()
+        state_cookie = cookie.get("reen_youtube_state")
+        code = (query.get("code") or [""])[0]
+        state = (query.get("state") or [""])[0]
+        cookie_state, separator, cookie_user_id = state_cookie.value.partition(".") if state_cookie else ("", "", "")
+        if not code or not separator or not state or not hmac.compare_digest(cookie_state, state):
+            return self.redirect("/?youtube_error=state", {"Set-Cookie": clear_state})
+        identity = self.session_user()
+        if not identity or str(identity["id"]) != cookie_user_id:
+            return self.redirect("/?auth_error=signin_required", {"Set-Cookie": clear_state})
+        try:
+            token_request = urllib.request.Request("https://oauth2.googleapis.com/token", data=urllib.parse.urlencode({
+                "code": code, "client_id": os.environ["GOOGLE_CLIENT_ID"], "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+                "redirect_uri": self.youtube_redirect_uri(), "grant_type": "authorization_code",
+            }).encode(), headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+            with urllib.request.urlopen(token_request, timeout=20) as response:
+                tokens = json.loads(response.read(100_000))
+            access_token = tokens.get("access_token")
+            if not access_token:
+                raise ValueError("Google returned no access token")
+            channel_request = urllib.request.Request("https://youtube.googleapis.com/youtube/v3/channels?part=snippet&mine=true", headers={"Authorization": "Bearer " + access_token})
+            with urllib.request.urlopen(channel_request, timeout=20) as response:
+                channels = json.loads(response.read(200_000)).get("items", [])
+            if not channels:
+                raise ValueError("No YouTube channel was found for the authorized Google account")
+            channel = channels[0]
+            refresh_token = tokens.get("refresh_token")
+            if not refresh_token:
+                with db() as c:
+                    old = c.execute("SELECT refresh_token FROM youtube_channels WHERE user_id=?", (identity["id"],)).fetchone()
+                if old:
+                    refresh_token = self.decrypt_youtube_token(old["refresh_token"])
+            if not refresh_token:
+                raise ValueError("Google did not provide offline access. Reconnect and approve access again.")
+            now = datetime.now(timezone.utc)
+            expires_at = datetime.fromtimestamp(now.timestamp() + int(tokens.get("expires_in", 3600)), timezone.utc).isoformat()
+            with db() as c:
+                c.execute("INSERT INTO youtube_channels(user_id,channel_id,channel_title,access_token,refresh_token,expires_at,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET channel_id=excluded.channel_id,channel_title=excluded.channel_title,access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,updated_at=excluded.updated_at", (identity["id"], str(channel["id"]), str(channel.get("snippet", {}).get("title", "YouTube channel")), self.encrypt_youtube_token(access_token), self.encrypt_youtube_token(refresh_token), expires_at, now.isoformat()))
+        except Exception as error:
+            print("[reen] YouTube authorization failed:", repr(error))
+            return self.redirect("/?youtube_error=connect_failed", {"Set-Cookie": clear_state})
+        return self.redirect("/?youtube_connected=1", {"Set-Cookie": clear_state})
+
+    @staticmethod
+    def decrypt_youtube_token(token):
+        from cryptography.fernet import Fernet
+        return Fernet(os.environ["TOKEN_ENCRYPTION_KEY"].encode()).decrypt(token.encode()).decode()
+
+    def youtube_status(self):
+        identity = self.session_user()
+        if not identity:
+            return self.send_json({"error": "Please sign in."}, 401)
+        with db() as c:
+            row = c.execute("SELECT channel_id,channel_title,updated_at FROM youtube_channels WHERE user_id=?", (identity["id"],)).fetchone()
+        return self.send_json({"connected": bool(row), "channel": dict(row) if row else None})
+
+    def youtube_disconnect(self):
+        identity = self.session_user()
+        if not identity:
+            return self.send_json({"error": "Please sign in."}, 401)
+        with db() as c:
+            row = c.execute("SELECT refresh_token FROM youtube_channels WHERE user_id=?", (identity["id"],)).fetchone()
+            c.execute("DELETE FROM youtube_channels WHERE user_id=?", (identity["id"],))
+        if row:
+            try:
+                token = self.decrypt_youtube_token(row["refresh_token"])
+                req = urllib.request.Request("https://oauth2.googleapis.com/revoke", data=urllib.parse.urlencode({"token": token}).encode(), headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+                urllib.request.urlopen(req, timeout=10).close()
+            except Exception as error:
+                print("[reen] YouTube token revoke failed:", repr(error))
+        return self.send_json({"ok": True})
+
+    def google_login_start(self):
+        client_id = os.environ.get("GOOGLE_CLIENT_ID")
+        if not client_id or not os.environ.get("GOOGLE_CLIENT_SECRET"):
+            return self.redirect("/?auth_error=google_not_configured")
+        try:
+            redirect_uri = self.google_redirect_uri()
+        except RuntimeError:
+            return self.redirect("/?auth_error=google_not_configured")
+        state = secrets.token_urlsafe(32)
+        params = urllib.parse.urlencode({
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "state": state,
+            "prompt": "select_account",
+        })
+        location = "https://accounts.google.com/o/oauth2/v2/auth?" + params
+        return self.redirect(location, {"Set-Cookie": self.google_state_cookie(state)})
+
+    def google_login_callback(self):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        clear_state = self.google_state_cookie("", clear=True)
+        if query.get("error"):
+            return self.redirect("/?auth_error=google_cancelled", {"Set-Cookie": clear_state})
+        code = (query.get("code") or [""])[0]
+        returned_state = (query.get("state") or [""])[0]
+        cookie = http.cookies.SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except http.cookies.CookieError:
+            cookie = http.cookies.SimpleCookie()
+        state_cookie = cookie.get("reen_google_state")
+        if not code or not state_cookie or not returned_state or not hmac.compare_digest(state_cookie.value, returned_state):
+            return self.redirect("/?auth_error=google_state", {"Set-Cookie": clear_state})
+
+        client_id = os.environ.get("GOOGLE_CLIENT_ID")
+        client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
+        if not client_id or not client_secret:
+            return self.redirect("/?auth_error=google_not_configured", {"Set-Cookie": clear_state})
+
+        try:
+            token_body = urllib.parse.urlencode({
+                "code": code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": self.google_redirect_uri(),
+                "grant_type": "authorization_code",
+            }).encode()
+            token_request = urllib.request.Request(
+                "https://oauth2.googleapis.com/token",
+                data=token_body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib.request.urlopen(token_request, timeout=15) as response:
+                tokens = json.loads(response.read(100_000))
+            access_token = tokens.get("access_token")
+            if not access_token:
+                raise ValueError("Google did not return an access token.")
+            profile_request = urllib.request.Request(
+                "https://openidconnect.googleapis.com/v1/userinfo",
+                headers={"Authorization": "Bearer " + access_token},
+            )
+            with urllib.request.urlopen(profile_request, timeout=15) as response:
+                profile = json.loads(response.read(100_000))
+        except Exception as error:
+            print("[reen] Google sign-in exchange failed:", repr(error))
+            return self.redirect("/?auth_error=google_failed", {"Set-Cookie": clear_state})
+
+        google_sub = str(profile.get("sub", ""))
+        email = str(profile.get("email", "")).strip().lower()
+        email_verified = profile.get("email_verified") is True
+        if not google_sub or not email_verified or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            return self.redirect("/?auth_error=google_email", {"Set-Cookie": clear_state})
+
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with db() as c:
+                if is_postgres():
+                    c.execute("SELECT pg_advisory_xact_lock(782314509128)")
+                user = c.execute("SELECT id FROM users WHERE google_sub=?", (google_sub,)).fetchone()
+                if user:
+                    user_id = user["id"]
+                else:
+                    user = c.execute("SELECT id,google_sub FROM users WHERE email=?", (email,)).fetchone()
+                    if user:
+                        return self.redirect("/?auth_error=google_account_conflict", {"Set-Cookie": clear_state})
+                    else:
+                        workspace_name = (str(profile.get("name", "")).strip()[:65] or email.split("@", 1)[0]) + "'s workspace"
+                        insert_user = "INSERT INTO users(email,password_hash,created_at,google_sub) VALUES(?,?,?,?)" + (" RETURNING id" if is_postgres() else "")
+                        cur = c.execute(insert_user, (email, "oauth_only$" + secrets.token_urlsafe(32), now, google_sub))
+                        user_id = cur.fetchone()["id"] if is_postgres() else cur.lastrowid
+                        insert_workspace = "INSERT INTO workspaces(name,created_at) VALUES(?,?)" + (" RETURNING id" if is_postgres() else "")
+                        cur = c.execute(insert_workspace, (workspace_name, now))
+                        workspace_id = cur.fetchone()["id"] if is_postgres() else cur.lastrowid
+                        c.execute("INSERT INTO memberships(workspace_id,user_id,role,created_at) VALUES(?,?, 'owner',?)", (workspace_id, user_id, now))
+                        defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "true"}
+                        c.executemany("INSERT INTO settings(workspace_id,key,value) VALUES(?,?,?)", [(workspace_id, key, value) for key, value in defaults.items()])
+        except Exception as error:
+            print("[reen] Google account setup failed:", repr(error))
+            return self.redirect("/?auth_error=google_failed", {"Set-Cookie": clear_state})
+
+        headers = {"Set-Cookie": [self.make_session(user_id)["Set-Cookie"], clear_state]}
+        return self.redirect("/", headers)
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/api/youtube/connect":
+            return self.youtube_connect_start()
+        if path == "/api/youtube/callback":
+            return self.youtube_connect_callback()
+        if path == "/api/youtube/status":
+            return self.youtube_status()
+        if path == "/api/auth/google":
+            return self.google_login_start()
+        if path == "/api/auth/google/callback":
+            return self.google_login_callback()
         if path == "/api/state":
             identity = self.session_user()
             if not identity: return self.send_json({"error": "Please sign in."}, 401)
@@ -354,6 +634,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/api/youtube/disconnect":
+            if not self.valid_origin(): return self.send_json({"error": "Request origin not allowed."}, 403)
+            return self.youtube_disconnect()
         try:
             if not self.valid_origin(): return self.send_json({"error": "Request origin was rejected."}, 403)
             video_match = re.fullmatch(r"/api/media/(\d+)/video", path)

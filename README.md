@@ -38,9 +38,9 @@ For example, start Reen with AI drafting enabled by setting your API key in the 
 
 To enable generated voiceover too, set `ELEVENLABS_API_KEY` in that same shell before starting the server. The video renderer currently creates animated typography and scene cards; it does not yet generate or source photographic footage. Keep the browser tab open while it renders the preview. AI voiceover is labeled in the video.
 
-Discovery currently returns recent news matches. It does not measure YouTube views or search volume, and the feed may be unavailable offline. Reen labels these as research leads; check the linked reporting and verify claims before publishing. The video uses generated typography and scene cards, not stock or AI-generated footage. Calendar dates are saved locally; YouTube OAuth and actual publishing are not implemented yet.
+Discovery currently returns recent news matches. It does not measure YouTube views or search volume, and the feed may be unavailable offline. Reen labels these as research leads; check the linked reporting and verify claims before publishing. The video uses generated typography and scene cards, not stock or AI-generated footage. Reen now supports per-user YouTube channel authorization, but actual video uploads and scheduled publishing are not implemented yet.
 
-The account flow is a local MVP, not production-ready identity management: email verification, password reset, team invitations, workspace switching, abuse controls, and a managed identity provider still need to be added before public launch. The local HTTP server is for development only; do not expose it directly to the public internet.
+Google sign-in uses an OpenID Connect authorization-code flow. Password accounts still need email verification and password reset; team invitations, workspace switching, and abuse controls also remain before public launch. The local HTTP server is for development only; do not expose it directly to the public internet.
 
 ## Deploy the frontend and backend on Vercel
 
@@ -50,15 +50,26 @@ Connect a Neon PostgreSQL database and a **private** Vercel Blob store to the pr
 
 - `DATABASE_URL` — Neon PostgreSQL connection string.
 - `BLOB_READ_WRITE_TOKEN` — added by connecting the private Vercel Blob store.
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` — Google sign-in credentials; the production callback is `https://reenstudios.vercel.app/api/auth/google/callback`.
+- `GOOGLE_YOUTUBE_REDIRECT_URI` — YouTube OAuth callback: `https://reenstudios.vercel.app/api/youtube/callback`.
+- `TOKEN_ENCRYPTION_KEY` — Fernet key for encrypting each user's YouTube access and refresh tokens. Generate one with `python3 -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"`; add it as a Vercel environment variable and keep it private. Rotating it requires reconnecting channels or migrating the stored tokens.
 - `OPENAI_API_KEY` — optional, for niche and script generation.
 - `ELEVENLABS_API_KEY` — optional, for voiceover generation.
 - `ELEVENLABS_VOICE_ID` and `ELEVENLABS_MODEL` — optional voice settings.
 
 The API creates its PostgreSQL tables at startup. Never commit connection strings or service keys. After saving the Vercel settings, redeploy the project. Local development continues to use SQLite and the local media folder.
 
+### Google Cloud setup for YouTube
+
+1. In Google Cloud, select Reen's project, enable **YouTube Data API v3**, and configure the OAuth consent screen for an external app.
+2. Create an OAuth client with application type **Web application**. Add `https://reenstudios.vercel.app` as an authorized JavaScript origin. Add both callback URLs as authorized redirect URIs: `https://reenstudios.vercel.app/api/auth/google/callback` (Reen sign-in) and `https://reenstudios.vercel.app/api/youtube/callback` (YouTube channel access).
+3. Add the client ID and client secret to Vercel as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Set `GOOGLE_REDIRECT_URI=https://reenstudios.vercel.app/api/auth/google/callback`, `GOOGLE_YOUTUBE_REDIRECT_URI=https://reenstudios.vercel.app/api/youtube/callback`, and a generated `TOKEN_ENCRYPTION_KEY`. Apply them to Production (and Preview if needed), then redeploy.
+4. In the OAuth consent screen, add the YouTube scopes `https://www.googleapis.com/auth/youtube.upload` and `https://www.googleapis.com/auth/youtube.readonly`. While the consent screen is in Testing, add each tester's Google account to the test users. Google may limit refresh-token lifetime for apps that remain in Testing; complete Google's verification and publish the consent screen before relying on long-term unattended access.
+5. Sign into Reen and select **Connect YouTube**. Each creator authorizes their own Google account and channel. Reen stores the credentials encrypted and server-side. Channel authorization does not upload videos; the publishing flow is still a separate implementation step.
+
 ## Next implementation steps
 
-1. Add YouTube OAuth and upload project setup, then upload approved videos as private drafts.
+1. Complete Google OAuth consent verification and implement approved video uploads as private drafts.
 2. Add licensed media, narration, captions, and video rendering with a final preview.
 3. Add robust scheduling jobs, retries, and notifications before enabling unattended publishing.
 4. Add richer trend sources and a transparent ranking users can tune.
