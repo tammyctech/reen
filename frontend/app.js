@@ -210,7 +210,7 @@ async function renderVideoPreview(){
     await new Promise((resolve,reject)=>{if(audio.readyState>=1&&Number.isFinite(audio.duration))resolve();else{audio.onloadedmetadata=resolve;audio.onerror=()=>reject(Error('Could not load the saved voiceover.'))}});
     if(!Number.isFinite(audio.duration)||audio.duration<=0)throw Error('Voiceover duration is unavailable.');
     const canvasStream=canvas.captureStream(30);audioCtx=new AudioContext();
-    const source=audioCtx.createMediaElementSource(audio),audioOut=audioCtx.createMediaStreamDestination();source.connect(audioOut);source.connect(audioCtx.destination);
+    const source=audioCtx.createMediaElementSource(audio),audioOut=audioCtx.createMediaStreamDestination();source.connect(audioOut);
     stream=new MediaStream([...canvasStream.getVideoTracks(),...audioOut.stream.getAudioTracks()]);
     const mime=supportedVideoMime();if(!mime)throw Error('This browser does not report a supported video recording format. Update your browser or try Chrome.');
     const chunks=[];recorder=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:1800000,audioBitsPerSecond:128000});
@@ -238,7 +238,7 @@ async function generateFullVideo(){
     const audioBuffer=await audioCtx.decodeAudioData(await audioResponse.arrayBuffer());
     const scenes=storyScenes($('#scriptText').value,$('#editTitle').value);if(!scenes.length)throw Error('The narration script is empty.');
     const canvas=$('#renderCanvas'),ctx=canvas.getContext('2d'),canvasStream=canvas.captureStream(30),audioOut=audioCtx.createMediaStreamDestination();
-    source=audioCtx.createBufferSource();source.buffer=audioBuffer;source.connect(audioOut);source.connect(audioCtx.destination);
+    source=audioCtx.createBufferSource();source.buffer=audioBuffer;source.connect(audioOut);
     stream=new MediaStream([...canvasStream.getVideoTracks(),...audioOut.stream.getAudioTracks()]);
     const mime=supportedVideoMime();if(!mime)throw Error('This browser does not report a supported video recording format. Update your browser or try Chrome.');
     const chunks=[];recorder=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:1800000,audioBitsPerSecond:128000});
