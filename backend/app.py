@@ -375,8 +375,10 @@ class Handler(SimpleHTTPRequestHandler):
                 workspace_name = str(data.get("workspace", "My workspace")).strip()[:80] or "My workspace"
                 if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
                     return self.send_json({"error": "Enter a valid email address."}, 400)
-                if len(password) < 12:
-                    return self.send_json({"error": "Use a password with at least 12 characters."}, 400)
+                if len(password) < 8:
+                    return self.send_json({"error": "Use a password with at least 8 characters."}, 400)
+                if password != str(data.get("confirm_password", "")):
+                    return self.send_json({"error": "The passwords do not match."}, 400)
                 now = datetime.now(timezone.utc).isoformat()
                 try:
                     with db() as c:
