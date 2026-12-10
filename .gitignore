@@ -1,0 +1,10 @@
+reen.sqlite3
+reen.sqlite3-shm
+reen.sqlite3-wal
+__pycache__/
+.env
+.env.*
+!.env.example
+.vercel/
+.DS_Store
+backend/media/
