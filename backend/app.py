@@ -436,6 +436,119 @@ class Handler(SimpleHTTPRequestHandler):
                 print("[reen] YouTube token revoke failed:", repr(error))
         return self.send_json({"ok": True})
 
+    def youtube_upload_access_token(self, user_id):
+        with db() as c:
+            channel = c.execute("SELECT access_token,refresh_token,expires_at FROM youtube_channels WHERE user_id=?", (user_id,)).fetchone()
+        if not channel:
+            raise RuntimeError("Connect your YouTube channel in Settings before publishing.")
+        expires = datetime.fromisoformat(channel["expires_at"].replace("Z", "+00:00"))
+        if expires.timestamp() > time.time() + 90:
+            return self.decrypt_youtube_token(channel["access_token"])
+        token_request = urllib.request.Request("https://oauth2.googleapis.com/token", data=urllib.parse.urlencode({
+            "client_id": os.environ.get("GOOGLE_CLIENT_ID", ""),
+            "client_secret": os.environ.get("GOOGLE_CLIENT_SECRET", ""),
+            "refresh_token": self.decrypt_youtube_token(channel["refresh_token"]),
+            "grant_type": "refresh_token",
+        }).encode(), headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+        try:
+            with urllib.request.urlopen(token_request, timeout=20) as response:
+                tokens = json.loads(response.read(100_000))
+        except urllib.error.HTTPError as error:
+            detail = json.loads(error.read(100_000) or b"{}")
+            if detail.get("error") == "invalid_grant":
+                raise RuntimeError("Your YouTube authorization expired. Disconnect and reconnect the channel in Settings.")
+            raise RuntimeError("Could not refresh YouTube authorization. Reconnect the channel in Settings.")
+        access = tokens.get("access_token")
+        if not access:
+            raise RuntimeError("Google did not return an upload authorization. Reconnect your YouTube channel.")
+        now = datetime.now(timezone.utc)
+        expires_at = datetime.fromtimestamp(now.timestamp() + int(tokens.get("expires_in", 3600)), timezone.utc).isoformat()
+        with db() as c:
+            c.execute("UPDATE youtube_channels SET access_token=?,expires_at=?,updated_at=? WHERE user_id=?", (self.encrypt_youtube_token(access), expires_at, now.isoformat(), user_id))
+        return access
+
+    def youtube_upload_start(self, identity, data):
+        story_id = int(data.get("id", 0))
+        with db() as c:
+            story = c.execute("SELECT title,sources FROM stories WHERE id=? AND workspace_id=?", (story_id, identity["workspace_id"])).fetchone()
+        if not story:
+            return self.send_json({"error": "Story not found in this workspace."}, 404)
+        mime = str(data.get("mime_type", ""))
+        if mime.split(";", 1)[0].strip() not in ("video/webm", "video/mp4"):
+            return self.send_json({"error": "Reen can publish WebM or MP4 video files."}, 415)
+        size = int(data.get("size", 0))
+        if size < 1024 or size > 2 * 1024 * 1024 * 1024:
+            return self.send_json({"error": "The video file is empty or exceeds Reen's 2 GB upload limit."}, 413)
+        title = str(data.get("title", story["title"])).strip()[:100] or "Reen video"
+        privacy = str(data.get("privacy", "private"))
+        if privacy not in ("private", "unlisted", "public"):
+            return self.send_json({"error": "Choose private, unlisted, or public visibility."}, 400)
+        sources = json.loads(story["sources"] or "[]")
+        source_lines = [str(item.get("url", "")) for item in sources if isinstance(item, dict) and item.get("url")]
+        description = "Created with Reen." + ("\n\nSources:\n" + "\n".join(source_lines[:12]) if source_lines else "")
+        metadata = json.dumps({"snippet": {"title": title, "description": description, "categoryId": "22"}, "status": {"privacyStatus": privacy}}).encode()
+        request = urllib.request.Request("https://youtube.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", data=metadata, headers={
+            "Authorization": "Bearer " + self.youtube_upload_access_token(identity["id"]),
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime,
+            "X-Upload-Content-Length": str(size),
+        }, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                upload_url = response.headers.get("Location", "")
+        except urllib.error.HTTPError as error:
+            detail = error.read(3000).decode("utf-8", "replace")
+            print("[reen] YouTube upload session failed:", error.code, detail)
+            return self.send_json({"error": "YouTube could not start the upload. Check that YouTube Data API v3 is enabled and the connected account has upload access."}, 502)
+        if not upload_url:
+            return self.send_json({"error": "YouTube did not return an upload session. Please try again."}, 502)
+        parsed = urllib.parse.urlsplit(upload_url)
+        if parsed.scheme != "https" or parsed.hostname not in ("youtube.googleapis.com", "www.googleapis.com") or parsed.path != "/upload/youtube/v3/videos" or not urllib.parse.parse_qs(parsed.query).get("upload_id"):
+            return self.send_json({"error": "YouTube returned an invalid upload session."}, 502)
+        return self.send_json({"upload_url": upload_url})
+
+    def youtube_upload_chunk(self, identity):
+        upload_url = self.headers.get("X-YouTube-Upload-Url", "")
+        parsed = urllib.parse.urlsplit(upload_url)
+        if parsed.scheme != "https" or parsed.hostname not in ("youtube.googleapis.com", "www.googleapis.com") or parsed.path != "/upload/youtube/v3/videos" or not urllib.parse.parse_qs(parsed.query).get("upload_id"):
+            return self.send_json({"error": "Invalid YouTube upload session. Restart the upload."}, 400)
+        mime = self.headers.get("Content-Type", "")
+        if mime.split(";", 1)[0].strip() not in ("video/webm", "video/mp4"):
+            return self.send_json({"error": "Unsupported video format."}, 415)
+        content_range = self.headers.get("Content-Range", "")
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+        length = int(self.headers.get("Content-Length", "0"))
+        if not match or length < 1 or length > 4 * 1024 * 1024 or int(match.group(2)) - int(match.group(1)) + 1 != length or int(match.group(3)) > 2 * 1024 * 1024 * 1024:
+            return self.send_json({"error": "Invalid upload chunk. Restart the upload."}, 400)
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            return self.send_json({"error": "The video chunk was incomplete. Retry the upload."}, 400)
+        request = urllib.request.Request(upload_url, data=raw, headers={
+            "Authorization": "Bearer " + self.youtube_upload_access_token(identity["id"]),
+            "Content-Type": mime,
+            "Content-Range": content_range,
+        }, method="PUT")
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                result = json.loads(response.read(200_000) or b"{}")
+                video_id = result.get("id")
+                if not video_id:
+                    return self.send_json({"error": "YouTube completed the upload without returning a video ID."}, 502)
+                return self.send_json({"done": True, "video_id": video_id, "video_url": "https://www.youtube.com/watch?v=" + urllib.parse.quote(str(video_id), safe="")})
+        except urllib.error.HTTPError as error:
+            if error.code == 308:
+                uploaded = error.headers.get("Range", "")
+                range_match = re.fullmatch(r"bytes=0-(\d+)", uploaded)
+                next_offset = int(range_match.group(1)) + 1 if range_match else 0
+                if next_offset <= int(match.group(1)):
+                    return self.send_json({"error": "YouTube did not confirm the uploaded chunk. Retry the upload."}, 502)
+                return self.send_json({"done": False, "next_offset": next_offset})
+            detail = error.read(3000).decode("utf-8", "replace")
+            print("[reen] YouTube video upload failed:", error.code, detail)
+            if error.code in (401, 403):
+                return self.send_json({"error": "YouTube rejected the upload permission. Reconnect the channel and confirm upload access in Google."}, 403)
+            return self.send_json({"error": "YouTube rejected a video upload chunk. Check the channel, video format, and API setup."}, 502)
+
     def google_login_start(self):
         client_id = os.environ.get("GOOGLE_CLIENT_ID")
         if not client_id or not os.environ.get("GOOGLE_CLIENT_SECRET"):
@@ -611,6 +724,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self.youtube_disconnect()
         try:
             if not self.valid_origin(): return self.send_json({"error": "Request origin was rejected."}, 403)
+            if path == "/api/youtube/upload/chunk":
+                identity = self.session_user()
+                if not identity: return self.send_json({"error": "Please sign in."}, 401)
+                return self.youtube_upload_chunk(identity)
             video_match = re.fullmatch(r"/api/media/(\d+)/video", path)
             if video_match:
                 identity = self.session_user()
@@ -676,6 +793,7 @@ class Handler(SimpleHTTPRequestHandler):
             identity = self.session_user()
             if not identity: return self.send_json({"error": "Please sign in."}, 401)
             workspace_id = identity["workspace_id"]
+            if path == "/api/youtube/upload/start": return self.youtube_upload_start(identity, data)
             if path == "/api/niche-ideas":
                 profile = settings_dict(workspace_id)
                 key = os.environ.get("OPENAI_API_KEY")
