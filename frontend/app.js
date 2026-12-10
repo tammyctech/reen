@@ -214,9 +214,9 @@ async function renderVideoPreview(){
     const chunks=[];recorder=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:1800000,audioBitsPerSecond:128000});
     const duration=audio.duration;
     const paint=()=>{const p=Math.min(1,audio.currentTime/duration),i=Math.min(scenes.length-1,Math.floor(p*scenes.length));drawStoryScene(ctx,canvas,scenes,i,p,app.current.title);if(recorder&&recorder.state==='recording')raf=requestAnimationFrame(paint)};
-    await audioCtx.resume();audio.currentTime=0;paint();
+    await audioCtx.resume();audio.currentTime=0;
     const finished=new Promise((resolve,reject)=>{recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};recorder.onerror=()=>reject(Error('Video rendering failed in the browser.'));recorder.onstop=()=>resolve(new Blob(chunks,{type:'video/webm'}));audio.onended=()=>{if(recorder.state==='recording')recorder.stop()}});
-    recorder.start(1000);status.textContent='Recording the video preview… keep this tab open.';await audio.play();
+    recorder.start(1000);paint();status.textContent='Recording the video preview… keep this tab open.';await audio.play();
     const blob=await finished;
     if(!blob.size)throw Error('The browser produced an empty video.');
     status.textContent='Preparing the finished preview…';keepVideoPreview(id,blob);
@@ -243,7 +243,7 @@ async function generateFullVideo(){
     const startAt=audioCtx.currentTime,duration=audioBuffer.duration;
     const paint=()=>{const elapsed=Math.min(duration,Math.max(0,audioCtx.currentTime-startAt)),p=elapsed/duration,i=Math.min(scenes.length-1,Math.floor(p*scenes.length));drawStoryScene(ctx,canvas,scenes,i,p,$('#editTitle').value);if(recorder&&recorder.state==='recording')raf=requestAnimationFrame(paint)};
     const finished=new Promise((resolve,reject)=>{recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};recorder.onerror=()=>reject(Error('Video rendering failed in the browser.'));recorder.onstop=()=>resolve(new Blob(chunks,{type:'video/webm'}));source.onended=()=>{if(recorder.state==='recording')recorder.stop()}});
-    paint();recorder.start(1000);status.textContent='Rendering scenes and narration… keep this tab open.';source.start();
+    recorder.start(1000);paint();status.textContent='Rendering scenes and narration… keep this tab open.';source.start();
     const blob=await finished;if(!blob.size)throw Error('The browser produced an empty video.');
     status.textContent='Preparing your preview…';keepVideoPreview(id,blob);
     await refreshState(false);openStory(id);toast('Preview ready. Watch it, download it, or connect YouTube to publish.');
