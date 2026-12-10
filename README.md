@@ -49,7 +49,7 @@ The root `vercel.json` configures two Vercel Services: the static app in `fronte
 Connect a Neon PostgreSQL database and a **private** Vercel Blob store to the project, then configure these Vercel environment variables:
 
 - `DATABASE_URL` — Neon PostgreSQL connection string.
-- `BLOB_READ_WRITE_TOKEN` — added by connecting the private Vercel Blob store.
+- Vercel Blob adds `BLOB_STORE_ID` and OIDC credentials when you connect the private store to the project. The Python SDK uses these automatically. A static `BLOB_READ_WRITE_TOKEN` is optional.
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` — Google sign-in credentials; the production callback is `https://reenstudios.vercel.app/api/auth/google/callback`.
 - `GOOGLE_YOUTUBE_REDIRECT_URI` — YouTube OAuth callback: `https://reenstudios.vercel.app/api/youtube/callback`.
 - `TOKEN_ENCRYPTION_KEY` — Fernet key for encrypting each user's YouTube access and refresh tokens. Generate one with `python3 -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"`; add it as a Vercel environment variable and keep it private. Rotating it requires reconnecting channels or migrating the stored tokens.

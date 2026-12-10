@@ -149,31 +149,14 @@ def media_path(workspace_id, story_id, ext):
 
 def media_upload(workspace_id, story_id, ext, content, content_type):
     if os.environ.get("VERCEL"):
-        token = os.environ.get("BLOB_READ_WRITE_TOKEN")
-        if not token:
-            raise RuntimeError("Voice storage is not connected. Add a private Vercel Blob store to this project.")
-        token_match = re.match(r"^vercel_blob_rw_([^_]+)_", token)
-        if not token_match:
-            raise RuntimeError("The Vercel Blob token is invalid. Reconnect the project's private Blob store.")
         pathname = "reen/workspaces/%s/stories/%s.%s" % (workspace_id, story_id, ext)
-        url = "https://blob.vercel-storage.com/" + urllib.parse.quote(pathname, safe="/")
-        req = urllib.request.Request(url, data=content, method="PUT", headers={
-            "Authorization": "Bearer " + token,
-            "x-vercel-blob-store-id": token_match.group(1),
-            "Content-Type": content_type,
-            "x-api-version": "13",
-            "x-content-type": content_type,
-            "x-add-random-suffix": "0",
-            "x-allow-overwrite": "1",
-        })
         try:
-            with urllib.request.urlopen(req, timeout=120) as response:
-                result = json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            detail = error.read(500).decode("utf-8", "replace")
-            print("[reen] blob upload failed:", error.code, detail)
-            raise RuntimeError("Could not save generated media to Vercel Blob. Check its access mode and project connection.")
-        return result.get("url", "")
+            from vercel.blob import sync as blob
+            result = blob.put_blob(pathname, content, access="private", content_type=content_type, allow_overwrite=True)
+            return result.url
+        except Exception as error:
+            print("[reen] private blob upload failed:", repr(error))
+            raise RuntimeError("Private Vercel Blob is not connected to this project. Connect the store to Reen and redeploy.") from error
     file_path = media_path(workspace_id, story_id, ext)
     file_path.write_bytes(content)
     return str(file_path)
@@ -181,12 +164,13 @@ def media_upload(workspace_id, story_id, ext, content, content_type):
 
 def media_read(storage_path):
     if str(storage_path).startswith("https://"):
-        headers = {}
-        token = os.environ.get("BLOB_READ_WRITE_TOKEN")
-        if token:
-            headers["Authorization"] = "Bearer " + token
-        with urllib.request.urlopen(urllib.request.Request(storage_path, headers=headers), timeout=60) as response:
-            return response.read(150_000_001)
+        try:
+            from vercel.blob import sync as blob
+            result = blob.get_blob(storage_path, access="private")
+            return result.body[:150_000_001]
+        except Exception as error:
+            print("[reen] private blob download failed:", repr(error))
+            raise RuntimeError("Could not read private media from Vercel Blob. Check the store connection.") from error
     file_path = Path(storage_path)
     if not file_path.is_file():
         raise FileNotFoundError(storage_path)
@@ -197,21 +181,11 @@ def media_delete(storage_path):
     if not storage_path:
         return
     if str(storage_path).startswith("https://"):
-        token = os.environ.get("BLOB_READ_WRITE_TOKEN")
-        if not token:
-            return
-        body = json.dumps({"urls": [storage_path]}).encode()
-        req = urllib.request.Request("https://blob.vercel-storage.com/delete", data=body, method="POST", headers={
-            "Authorization": "Bearer " + token,
-            "x-vercel-blob-store-id": token.split("_")[3] if len(token.split("_")) > 4 else "",
-            "Content-Type": "application/json",
-            "x-api-version": "13",
-        })
         try:
-            with urllib.request.urlopen(req, timeout=20):
-                pass
+            from vercel.blob import sync as blob
+            blob.delete_blob(storage_path)
         except Exception as error:
-            print("[reen] blob cleanup failed:", repr(error))
+            print("[reen] private blob cleanup failed:", repr(error))
         return
     try:
         Path(storage_path).unlink(missing_ok=True)

@@ -82,6 +82,10 @@ async def dispatch(request: Request, path: str) -> Response:
     body = await request.body()
     context = RequestHandlerAdapter(request, body)
     try:
+        # The Vercel Blob Python SDK reads the request-scoped OIDC token from
+        # these headers; connected stores do not need a static read-write key.
+        from vercel.headers import set_headers
+        set_headers(request.headers)
         if request.method == "GET":
             Handler.do_GET(context)
         elif request.method == "POST":
