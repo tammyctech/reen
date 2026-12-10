@@ -37,7 +37,9 @@ class PostgresConnection:
         return self.connection.execute(sql.replace("?", "%s"), parameters)
 
     def executemany(self, sql, parameters):
-        return self.connection.executemany(sql.replace("?", "%s"), parameters)
+        cursor = self.connection.cursor()
+        cursor.executemany(sql.replace("?", "%s"), parameters)
+        return cursor
 
     def __enter__(self):
         return self
@@ -74,6 +76,8 @@ def is_postgres():
 def init_db():
     with db() as c:
         if os.environ.get("DATABASE_URL"):
+            # Serialize cold-start schema creation across concurrent serverless instances.
+            c.execute("SELECT pg_advisory_xact_lock(782314509127)")
             c.execute("CREATE TABLE IF NOT EXISTS users (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS workspaces (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS memberships (workspace_id BIGINT NOT NULL REFERENCES workspaces(id), user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('owner','admin','editor','viewer')), created_at TEXT NOT NULL, PRIMARY KEY(workspace_id,user_id))")
