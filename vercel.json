@@ -7,8 +7,7 @@
     "backend": {
       "root": "backend/",
       "entrypoint": "main:app",
-      "framework": "fastapi",
-      "maxDuration": 300
+      "framework": "fastapi"
     }
   },
   "rewrites": [
