@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reen local MVP: SQLite story workspace, Google News RSS discovery, optional OpenAI drafts."""
+"""Reen API and local development server."""
 import json
 import hashlib
 import hmac
@@ -28,15 +28,63 @@ DISCOVERY_CACHE = {}
 DISCOVERY_CACHE_TTL = 600
 
 
+class PostgresConnection:
+    """Keep the existing SQLite-style query calls working with PostgreSQL."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, parameters=()):
+        return self.connection.execute(sql.replace("?", "%s"), parameters)
+
+    def executemany(self, sql, parameters):
+        return self.connection.executemany(sql.replace("?", "%s"), parameters)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self.connection.rollback() if exc_type else self.connection.commit()
+        finally:
+            self.connection.close()
+        return False
+
+
 def db():
+    database_url = os.environ.get("DATABASE_URL")
+    if database_url:
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise RuntimeError("The production database driver is missing. Redeploy with backend requirements installed.") from exc
+        return PostgresConnection(psycopg.connect(database_url, row_factory=dict_row, connect_timeout=10))
+    if os.environ.get("VERCEL"):
+        raise RuntimeError("Reen's database is not connected yet. Add DATABASE_URL in the Vercel project settings.")
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
+def is_postgres():
+    return bool(os.environ.get("DATABASE_URL"))
+
+
 def init_db():
     with db() as c:
+        if os.environ.get("DATABASE_URL"):
+            c.execute("CREATE TABLE IF NOT EXISTS users (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS workspaces (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS memberships (workspace_id BIGINT NOT NULL REFERENCES workspaces(id), user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('owner','admin','editor','viewer')), created_at TEXT NOT NULL, PRIMARY KEY(workspace_id,user_id))")
+            c.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS settings (workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(workspace_id,key))")
+            c.execute("CREATE TABLE IF NOT EXISTS stories (id BIGSERIAL PRIMARY KEY, workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, title TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'Long-form · 6–8 minutes', status TEXT NOT NULL DEFAULT 'Idea', sources TEXT NOT NULL DEFAULT '[]', script TEXT NOT NULL DEFAULT '', publish_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, voiceover_path TEXT NOT NULL DEFAULT '', video_path TEXT NOT NULL DEFAULT '', characters_json TEXT NOT NULL DEFAULT '[]', voice_style TEXT NOT NULL DEFAULT 'documentary')")
+            defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "false"}
+            for workspace in c.execute("SELECT id FROM workspaces").fetchall():
+                for key, value in defaults.items():
+                    c.execute("INSERT INTO settings(workspace_id,key,value) VALUES(?,?,?) ON CONFLICT(workspace_id,key) DO NOTHING", (workspace["id"], key, value))
+            return
         c.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS memberships (workspace_id INTEGER NOT NULL REFERENCES workspaces(id), user_id INTEGER NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK(role IN ('owner','admin','editor','viewer')), created_at TEXT NOT NULL, PRIMARY KEY(workspace_id,user_id))")
@@ -64,7 +112,7 @@ def init_db():
         defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "false"}
         for workspace in c.execute("SELECT id FROM workspaces").fetchall():
             for k, v in defaults.items():
-                c.execute("INSERT OR IGNORE INTO settings(workspace_id,key,value) VALUES(?,?,?)", (workspace["id"],k,v))
+                c.execute("INSERT INTO settings(workspace_id,key,value) VALUES(?,?,?) ON CONFLICT(workspace_id,key) DO NOTHING", (workspace["id"],k,v))
 
 
 def settings_dict(workspace_id):
@@ -85,6 +133,78 @@ def media_path(workspace_id, story_id, ext):
     folder = MEDIA_DIR / ("workspace_" + str(workspace_id))
     folder.mkdir(parents=True, exist_ok=True)
     return folder / ("story_" + str(story_id) + "." + ext)
+
+
+def media_upload(workspace_id, story_id, ext, content, content_type):
+    if os.environ.get("VERCEL"):
+        token = os.environ.get("BLOB_READ_WRITE_TOKEN")
+        if not token:
+            raise RuntimeError("Voice storage is not connected. Add a private Vercel Blob store to this project.")
+        token_match = re.match(r"^vercel_blob_rw_([^_]+)_", token)
+        if not token_match:
+            raise RuntimeError("The Vercel Blob token is invalid. Reconnect the project's private Blob store.")
+        pathname = "reen/workspaces/%s/stories/%s.%s" % (workspace_id, story_id, ext)
+        url = "https://blob.vercel-storage.com/" + urllib.parse.quote(pathname, safe="/")
+        req = urllib.request.Request(url, data=content, method="PUT", headers={
+            "Authorization": "Bearer " + token,
+            "x-vercel-blob-store-id": token_match.group(1),
+            "Content-Type": content_type,
+            "x-api-version": "13",
+            "x-content-type": content_type,
+            "x-add-random-suffix": "0",
+            "x-allow-overwrite": "1",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=120) as response:
+                result = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            detail = error.read(500).decode("utf-8", "replace")
+            print("[reen] blob upload failed:", error.code, detail)
+            raise RuntimeError("Could not save generated media to Vercel Blob. Check its access mode and project connection.")
+        return result.get("url", "")
+    file_path = media_path(workspace_id, story_id, ext)
+    file_path.write_bytes(content)
+    return str(file_path)
+
+
+def media_read(storage_path):
+    if str(storage_path).startswith("https://"):
+        headers = {}
+        token = os.environ.get("BLOB_READ_WRITE_TOKEN")
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        with urllib.request.urlopen(urllib.request.Request(storage_path, headers=headers), timeout=60) as response:
+            return response.read(150_000_001)
+    file_path = Path(storage_path)
+    if not file_path.is_file():
+        raise FileNotFoundError(storage_path)
+    return file_path.read_bytes()
+
+
+def media_delete(storage_path):
+    if not storage_path:
+        return
+    if str(storage_path).startswith("https://"):
+        token = os.environ.get("BLOB_READ_WRITE_TOKEN")
+        if not token:
+            return
+        body = json.dumps({"urls": [storage_path]}).encode()
+        req = urllib.request.Request("https://blob.vercel-storage.com/delete", data=body, method="POST", headers={
+            "Authorization": "Bearer " + token,
+            "x-vercel-blob-store-id": token.split("_")[3] if len(token.split("_")) > 4 else "",
+            "Content-Type": "application/json",
+            "x-api-version": "13",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=20):
+                pass
+        except Exception as error:
+            print("[reen] blob cleanup failed:", repr(error))
+        return
+    try:
+        Path(storage_path).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def extract_narration(script):
@@ -157,7 +277,7 @@ class Handler(SimpleHTTPRequestHandler):
         expires = datetime.fromtimestamp(now.timestamp() + 60*60*24*30, timezone.utc).isoformat()
         with db() as c:
             c.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)", (token_hash,user_id,expires,now.isoformat()))
-        secure = "; Secure" if os.environ.get("REEN_SECURE_COOKIE") == "1" else ""
+        secure = "; Secure" if os.environ.get("REEN_SECURE_COOKIE") == "1" or os.environ.get("VERCEL") else ""
         return {"Set-Cookie": "reen_session=" + token + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000" + secure}
 
     def clear_session(self):
@@ -168,7 +288,7 @@ class Handler(SimpleHTTPRequestHandler):
         if morsel:
             with db() as c:
                 c.execute("DELETE FROM sessions WHERE token_hash=?", (hashlib.sha256(morsel.value.encode()).hexdigest(),))
-        secure = "; Secure" if os.environ.get("REEN_SECURE_COOKIE") == "1" else ""
+        secure = "; Secure" if os.environ.get("REEN_SECURE_COOKIE") == "1" or os.environ.get("VERCEL") else ""
         return {"Set-Cookie": "reen_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" + secure}
 
     def valid_origin(self):
@@ -203,9 +323,10 @@ class Handler(SimpleHTTPRequestHandler):
             field = "voiceover_path" if kind == "voiceover" else "video_path"
             if not row or not row[field]: return self.send_error(404)
             ext = "mp3" if kind == "voiceover" else "webm"
-            file_path = media_path(identity["workspace_id"], story_id, ext)
-            if not file_path.is_file(): return self.send_error(404)
-            raw = file_path.read_bytes()
+            try:
+                raw = media_read(row[field])
+            except (FileNotFoundError, urllib.error.HTTPError):
+                return self.send_error(404)
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg" if kind == "voiceover" else "video/webm")
             self.send_header("Content-Length", str(len(raw)))
@@ -244,10 +365,8 @@ class Handler(SimpleHTTPRequestHandler):
                 raw = self.rfile.read(length)
                 if len(raw) != length or not raw.startswith(b"\x1a\x45\xdf\xa3"):
                     return self.send_json({"error": "The browser did not return a valid WebM video."}, 400)
-                file_path = media_path(identity["workspace_id"], story_id, "webm")
-                temp_path = file_path.with_suffix(".tmp")
-                temp_path.write_bytes(raw); temp_path.replace(file_path)
-                with db() as c: c.execute("UPDATE stories SET video_path=?,updated_at=? WHERE id=? AND workspace_id=?", (str(file_path),datetime.now(timezone.utc).isoformat(),story_id,identity["workspace_id"]))
+                video_path = media_upload(identity["workspace_id"], story_id, "webm", raw, "video/webm")
+                with db() as c: c.execute("UPDATE stories SET video_path=?,updated_at=? WHERE id=? AND workspace_id=?", (video_path,datetime.now(timezone.utc).isoformat(),story_id,identity["workspace_id"]))
                 return self.send_json({"ok": True, "video_url": "/api/media/%d/video" % story_id})
             data = self.read_json()
             if path == "/api/signup":
@@ -261,13 +380,18 @@ class Handler(SimpleHTTPRequestHandler):
                 now = datetime.now(timezone.utc).isoformat()
                 try:
                     with db() as c:
-                        cur = c.execute("INSERT INTO users(email,password_hash,created_at) VALUES(?,?,?)", (email,password_hash(password),now))
-                        user_id = cur.lastrowid
-                        ws = c.execute("INSERT INTO workspaces(name,created_at) VALUES(?,?)", (workspace_name,now)).lastrowid
+                        user_sql = "INSERT INTO users(email,password_hash,created_at) VALUES(?,?,?)" + (" RETURNING id" if is_postgres() else "")
+                        cur = c.execute(user_sql, (email,password_hash(password),now))
+                        user_id = cur.fetchone()["id"] if is_postgres() else cur.lastrowid
+                        workspace_sql = "INSERT INTO workspaces(name,created_at) VALUES(?,?)" + (" RETURNING id" if is_postgres() else "")
+                        cur = c.execute(workspace_sql, (workspace_name,now))
+                        ws = cur.fetchone()["id"] if is_postgres() else cur.lastrowid
                         c.execute("INSERT INTO memberships(workspace_id,user_id,role,created_at) VALUES(?,?, 'owner',?)", (ws,user_id,now))
                         defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "false"}
                         c.executemany("INSERT INTO settings(workspace_id,key,value) VALUES(?,?,?)", [(ws,k,v) for k,v in defaults.items()])
-                except sqlite3.IntegrityError:
+                except Exception as error:
+                    is_duplicate = isinstance(error, sqlite3.IntegrityError) or error.__class__.__name__ in ("UniqueViolation", "IntegrityError")
+                    if not is_duplicate: raise
                     return self.send_json({"error": "An account with that email already exists."}, 409)
                 return self.send_json({"email":email,"workspace":workspace_name,"role":"owner"},201,self.make_session(user_id))
             if path == "/api/login":
@@ -329,11 +453,11 @@ class Handler(SimpleHTTPRequestHandler):
                     print("[reen] voice generation failed:", e.code, e.read(1000).decode("utf-8", "replace"))
                     return self.send_json({"error": "Voice generation failed. Check the ElevenLabs key, voice ID, and account access."}, 502)
                 if len(audio) > 100_000_000: return self.send_json({"error": "The generated narration is too large."}, 413)
-                audio_path = media_path(workspace_id, story_id, "mp3")
-                audio_path.write_bytes(audio)
-                video_path = media_path(workspace_id, story_id, "webm")
-                if video_path.exists(): video_path.unlink()
-                with db() as c: c.execute("UPDATE stories SET voiceover_path=?,video_path='',updated_at=? WHERE id=? AND workspace_id=?", (str(audio_path),datetime.now(timezone.utc).isoformat(),story_id,workspace_id))
+                with db() as c:
+                    old = c.execute("SELECT video_path FROM stories WHERE id=? AND workspace_id=?", (story_id,workspace_id)).fetchone()
+                audio_path = media_upload(workspace_id, story_id, "mp3", audio, "audio/mpeg")
+                if old: media_delete(old["video_path"])
+                with db() as c: c.execute("UPDATE stories SET voiceover_path=?,video_path='',updated_at=? WHERE id=? AND workspace_id=?", (audio_path,datetime.now(timezone.utc).isoformat(),story_id,workspace_id))
                 return self.send_json({"ok": True, "voiceover_url": "/api/media/%d/voiceover" % story_id, "ai_generated": True})
             if path == "/api/settings":
                 allowed = {"niche", "audience", "region", "language", "schedule"}
@@ -350,8 +474,10 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": "Enter a story idea."}, 400)
                 now = datetime.now(timezone.utc).isoformat()
                 with db() as c:
-                    cur = c.execute("INSERT INTO stories(workspace_id,title,format,status,sources,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", (workspace_id,title, str(data.get("format", "Long-form · 6–8 minutes"))[:100], "Idea", json.dumps(data.get("sources", [])[:12]), now, now))
-                    story = story_dict(c.execute("SELECT * FROM stories WHERE id=?", (cur.lastrowid,)).fetchone())
+                    insert_sql = "INSERT INTO stories(workspace_id,title,format,status,sources,created_at,updated_at) VALUES(?,?,?,?,?,?,?)" + (" RETURNING id" if is_postgres() else "")
+                    cur = c.execute(insert_sql, (workspace_id,title, str(data.get("format", "Long-form · 6–8 minutes"))[:100], "Idea", json.dumps(data.get("sources", [])[:12]), now, now))
+                    story_id = cur.fetchone()["id"] if is_postgres() else cur.lastrowid
+                    story = story_dict(c.execute("SELECT * FROM stories WHERE id=?", (story_id,)).fetchone())
                 return self.send_json({"story": story}, 201)
             m = re.fullmatch(r"/api/stories/(\d+)", path)
             if m:
@@ -359,7 +485,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if "sources" in fields: fields["sources"] = json.dumps(fields["sources"])
                 if "characters" in fields: fields["characters_json"] = json.dumps(fields.pop("characters"))
                 if not fields: return self.send_json({"error": "No fields to update."}, 400)
-                with db() as c: existing = c.execute("SELECT title,script,voice_style,characters_json FROM stories WHERE id=? AND workspace_id=?", (sid,workspace_id)).fetchone()
+                with db() as c: existing = c.execute("SELECT title,script,voice_style,characters_json,voiceover_path,video_path FROM stories WHERE id=? AND workspace_id=?", (sid,workspace_id)).fetchone()
                 if not existing: return self.send_json({"error": "Story not found."}, 404)
                 invalidate_voice = ("script" in fields and fields["script"] != existing["script"]) or ("title" in fields and fields["title"] != existing["title"]) or ("voice_style" in fields and fields["voice_style"] != existing["voice_style"])
                 invalidate_video = invalidate_voice or ("characters_json" in fields and fields["characters_json"] != existing["characters_json"])
@@ -373,9 +499,8 @@ class Handler(SimpleHTTPRequestHandler):
                     row = c.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (sid,workspace_id)).fetchone()
                 if not row: return self.send_json({"error": "Story not found."}, 404)
                 if invalidate_video:
-                    for ext in (("mp3", "webm") if invalidate_voice else ("webm",)):
-                        old_file = media_path(workspace_id, sid, ext)
-                        if old_file.exists(): old_file.unlink()
+                    if invalidate_voice: media_delete(existing["voiceover_path"])
+                    media_delete(existing["video_path"])
                 return self.send_json({"story": story_dict(row)})
             if path == "/api/draft":
                 story = data.get("story", {})
@@ -386,9 +511,8 @@ class Handler(SimpleHTTPRequestHandler):
                 now = datetime.now(timezone.utc).isoformat()
                 with db() as c:
                     c.execute("UPDATE stories SET script=?,status='In review',voiceover_path='',video_path='',updated_at=? WHERE id=? AND workspace_id=?", (text, now, int(story["id"]),workspace_id))
-                for ext in ("mp3", "webm"):
-                    old_file = media_path(workspace_id, int(story["id"]), ext)
-                    if old_file.exists(): old_file.unlink()
+                media_delete(owned["voiceover_path"])
+                media_delete(owned["video_path"])
                 return self.send_json({"script": text, "ai_enabled": bool(os.environ.get("OPENAI_API_KEY"))})
             if path == "/api/schedule":
                 sid = int(data.get("id", 0)); when = str(data.get("publish_at", ""))[:40]
