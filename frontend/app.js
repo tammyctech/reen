@@ -1,6 +1,8 @@
 const $ = (s, root=document) => root.querySelector(s);
 const esc = (v='') => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const app = { page:'Overview', settings:{}, stories:[], items:[], dashboardItems:[], discoverPage:1, discoverPerPage:5, showAllNiches:false, current:null, me:null, youtube:null, onboardingComplete:false, ai:false };
+const savedPageNames=['Overview','Discover','Story studio','Schedule','Analytics','Settings','Premium'];
+function restoredPage(){try{const page=sessionStorage.getItem('reen-current-page');return savedPageNames.includes(page)?page:'Overview'}catch{return 'Overview'}}
+const app = { page:restoredPage(), settings:{}, stories:[], items:[], dashboardItems:[], discoverPage:1, discoverPerPage:5, showAllNiches:false, current:null, me:null, youtube:null, onboardingComplete:false, ai:false };
 const CAST_OPTIONS=['Narrator','Story subject','Historian','Local witness','Investigator','Local guide'];
 const overviewHTML = $('.content').innerHTML;
 const toast = msg => { const t=$('#toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),2800); };
@@ -33,6 +35,7 @@ function showAuthenticated(me){
 }
 function setPage(name) {
   app.page=name; $('#crumb').textContent=name;
+  try{if(name!=='Onboarding')sessionStorage.setItem('reen-current-page',name)}catch{}
   document.body.classList.toggle('onboarding',name==='Onboarding');
   document.querySelectorAll('.bottom-nav [data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===name));
   $('#moreMenu').classList.toggle('active',['Analytics','Settings','Premium'].includes(name));$('#moreMenu').setAttribute('aria-expanded','false');$('#moreDropdown').classList.remove('open');
@@ -137,6 +140,7 @@ function renderStudio(){
 }
 function openStory(id){
   const s=app.stories.find(x=>x.id===id); if(!s)return; app.current=s;
+  try{sessionStorage.setItem('reen-current-story',String(id))}catch{}
   if(app.page!=='Story studio') setPage('Story studio');
   // Render studio first, then place the editor alongside the saved-story list.
   const layout=$('.studio-layout'); if(!layout)return;
@@ -272,7 +276,7 @@ async function saveSettings(e){e.preventDefault();const body=Object.fromEntries(
 function renderAnalytics(){basePage('Channel insights','Analytics','Connect a channel to prepare Reen for YouTube publishing.');$('#pageBody').innerHTML=`<div class="panel empty">${app.youtube?.connected?'Connected channel: '+esc(app.youtube.channel.channel_title)+'. Channel analytics are not implemented yet.':'Connect a YouTube channel in Settings to authorize Reen.'}</div>`;}
 function openModal(title='Start a new story',desc='Add a topic to save it to your local story workspace.'){ $('#modalTitle').textContent=title;$('#modalDesc').textContent=desc;$('#modal').classList.add('open');setTimeout(()=>$('#topic').focus(),50)}
 async function createStory(){const title=$('#topic').value.trim();if(!title){$('#topic').focus();toast('Add a story idea to continue');return}try{const d=await api('/api/stories',{method:'POST',body:JSON.stringify({title,format:$('#format').value})});app.stories.unshift(d.story);$('#modal').classList.remove('open');$('#topic').value='';toast('Story saved to your workspace');openStory(d.story.id)}catch(e){toast(e.message)}}
-async function refreshState(goOverview=true){const d=await api('/api/state');app.settings=d.settings;app.stories=d.stories;app.ai=d.ai_enabled;app.me=d.me;app.youtube=await api('/api/youtube/status').catch(()=>({connected:false,channel:null}));app.onboardingComplete=true;showAuthenticated(d.me);if(app.page==='Onboarding')app.page='Overview';if(goOverview)setPage(app.page)}
+async function refreshState(goOverview=true){const d=await api('/api/state');app.settings=d.settings;app.stories=d.stories;app.ai=d.ai_enabled;app.me=d.me;app.youtube=await api('/api/youtube/status').catch(()=>({connected:false,channel:null}));app.onboardingComplete=true;showAuthenticated(d.me);if(app.page==='Onboarding')app.page='Overview';if(goOverview){setPage(app.page);if(app.page==='Story studio'){try{const id=Number(sessionStorage.getItem('reen-current-story'));if(id)openStory(id)}catch{}}}}
 document.querySelectorAll('.bottom-nav [data-page]').forEach(b=>b.onclick=()=>setPage(b.dataset.page));
 document.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>setPage(b.dataset.goto));
 $('#newStory').onclick=()=>openModal();$('#create').onclick=createStory;$('#close').onclick=$('#cancel').onclick=()=>$('#modal').classList.remove('open');$('#modal').onclick=e=>{if(e.target.id==='modal')$('#modal').classList.remove('open')};
