@@ -3,3 +3,4 @@ psycopg[binary]>=3.2,<4
 cryptography>=44,<47
 vercel>=0.5.6,<1
 imageio-ffmpeg>=0.5.1,<1
+runwayml>=3,<4

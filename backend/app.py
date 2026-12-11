@@ -251,6 +251,59 @@ def json2video_upload_audio(api_key, audio, story_id, job_id):
     return file_url
 
 
+def json2video_upload_video(api_key, video, story_id, job_id, scene_number):
+    name = "reen-scene-%s-%s-%02d.mp4" % (story_id, job_id.replace("-", ""), scene_number)
+    result = json2video_api(api_key, "media/file", "POST", {"name": name, "contentType": "video/mp4", "size": len(video), "folder": "temp"})
+    upload_url, file_url = result.get("uploadUrl"), result.get("fileUrl")
+    if not upload_url or not file_url:
+        raise RuntimeError("JSON2Video did not provide an upload URL for an AI scene.")
+    request = urllib.request.Request(upload_url, data=video, headers={"Content-Type": "video/mp4"}, method="PUT")
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            response.read(1024)
+    except (urllib.error.HTTPError, urllib.error.URLError) as error:
+        print("[reen] JSON2Video scene upload failed:", repr(error))
+        raise RuntimeError("Could not transfer a generated scene to JSON2Video.") from error
+    return file_url
+
+
+def runway_client():
+    try:
+        from runwayml import RunwayML
+    except ImportError as error:
+        raise RuntimeError("The Runway Python SDK is missing. Redeploy the backend with its requirements installed.") from error
+    return RunwayML(api_key=os.environ.get("RUNWAYML_API_SECRET"))
+
+
+def runway_value(task, key, default=None):
+    return task.get(key, default) if isinstance(task, dict) else getattr(task, key, default)
+
+
+def runway_start_scene(prompt):
+    model = os.environ.get("RUNWAY_VIDEO_MODEL", "seedance2_5")
+    task = runway_client().text_to_video.create(model=model, prompt_text=prompt, ratio="1280:720", duration=5)
+    task_id = runway_value(task, "id")
+    if not task_id:
+        raise RuntimeError("Runway did not return a video task ID.")
+    return str(task_id)
+
+
+def runway_get_task(task_id):
+    return runway_client().tasks.retrieve(task_id)
+
+
+def runway_scene_prompt(title, narration, cast, index, total):
+    cast_text = ", ".join(str(character) for character in cast[:6]) if isinstance(cast, list) else str(cast)
+    return ("Generate a 5-second cinematic live-action documentary shot for a YouTube story. "
+            "Show the people and objects physically performing the action described; prioritize visible motion, "
+            "natural body movement, expressive faces, realistic lighting and a moving but controlled camera. "
+            "Use a historically plausible setting and wardrobe when the narration calls for it. "
+            "Do not show written words, captions, signs, logos, title cards, interfaces, or diagrams. "
+            "The scene will be joined to separately recorded narration, so generate no dialogue or music. "
+            "Keep the visual style coherent across scenes. Story title: %s. Selected character roles: %s. "
+            "Scene %d of %d. Visual action to portray: %s") % (str(title)[:180], cast_text[:220], index, total, str(narration)[:900])
+
+
 def json2video_scene_html(title, narration, index, total):
     title = html.escape(str(title)[:90])
     narration = html.escape(" ".join(str(narration).split())[:190])
@@ -270,6 +323,17 @@ def json2video_scene_html(title, narration, index, total):
 def json2video_movie_payload(title, scenes, audio_url, resolution, story_id):
     movie_scenes = [{"duration": scene["duration"], "background-color": "#09151c", "elements": [{"type": "html", "html": json2video_scene_html(title, scene["text"], index + 1, len(scenes)), "width": 1280, "height": 720, "duration": scene["duration"], "cache": False}]} for index, scene in enumerate(scenes)]
     return {"resolution": "sd" if resolution == "360p" else "hd", "quality": "medium", "cache": False, "scenes": movie_scenes, "elements": [{"type": "audio", "src": audio_url, "duration": -2, "volume": 1}], "client-data": {"product": "Reen", "story_id": story_id}}
+
+
+def json2video_footage_payload(scenes, scene_assets, audio_url, resolution, story_id):
+    movie_scenes = []
+    for scene, asset in zip(scenes, scene_assets):
+        movie_scenes.append({
+            "duration": scene["duration"],
+            "transition": {"style": "fade", "duration": 0.35},
+            "elements": [{"type": "video", "src": asset, "duration": scene["duration"], "muted": True, "resize": "cover", "cache": True}],
+        })
+    return {"resolution": "sd" if resolution == "360p" else "hd", "quality": "low", "cache": False, "scenes": movie_scenes, "elements": [{"type": "audio", "src": audio_url, "duration": -2, "volume": 1}], "client-data": {"product": "Reen", "story_id": story_id}}
 
 
 def json2video_status(api_key, project_id):
@@ -383,7 +447,7 @@ def video_job_response(job):
     scenes = json.loads(job["scenes_json"] or "[]")
     provider = job["provider"]
     done = len(scenes) if provider == "json2video" and job["status"] == "complete" else (0 if provider == "json2video" else len(clips))
-    previews = ["/api/video/jobs/%s/scenes/%d" % (job["id"], index + 1) for index in range(len(clips))] if provider == "gemini" else []
+    previews = ["/api/video/jobs/%s/scenes/%d" % (job["id"], index + 1) for index in range(len(clips))] if provider in ("gemini", "runway_json2video") else []
     return {"id": job["id"], "status": job["status"], "provider": provider, "done": done, "total": len(scenes), "scenes": previews, "resolution": job["resolution"], "error": job["error"] or "", "video_url": "/api/media/%s/video" % job["story_id"] if job["status"] == "complete" else ""}
 
 
@@ -915,8 +979,11 @@ class Handler(SimpleHTTPRequestHandler):
         if resolution not in ("360p", "720p"):
             return self.send_json({"error": "Choose 360p or 720p video quality."}, 400)
         api_key = os.environ.get("JSON2VIDEO_API_KEY")
+        runway_key = os.environ.get("RUNWAYML_API_SECRET")
+        if not runway_key:
+            return self.send_json({"error": "AI footage generation needs RUNWAYML_API_SECRET in the Reen backend environment."}, 503)
         if not api_key:
-            return self.send_json({"error": "Video rendering needs JSON2VIDEO_API_KEY in the Reen backend environment."}, 503)
+            return self.send_json({"error": "Final video assembly needs JSON2VIDEO_API_KEY in the Reen backend environment."}, 503)
         with db() as connection:
             story = connection.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (story_id, identity["workspace_id"])).fetchone()
             active = connection.execute("SELECT * FROM video_jobs WHERE story_id=? AND workspace_id=? AND status IN ('starting','running','assembling') ORDER BY created_at DESC LIMIT 1", (story_id, identity["workspace_id"])).fetchone()
@@ -935,33 +1002,31 @@ class Handler(SimpleHTTPRequestHandler):
             duration = audio_duration(media_read(story["voiceover_path"]))
         except RuntimeError as error:
             return self.send_json({"error": str(error)}, 503)
-        count = max(4, min(30, int((duration + 14) // 15)))
+        count = max(1, min(30, int((duration + 4) // 5)))
         estimate = 0.0
         chunks = split_video_narration(narration, count)
         scenes, remaining = [], duration
         for index, text in enumerate(chunks):
-            seconds = round(remaining, 2) if index == len(chunks) - 1 else round(duration / count, 2)
+            seconds = round(remaining, 2) if index == len(chunks) - 1 else min(5.0, round(duration - sum(s["duration"] for s in scenes), 2))
+            if seconds <= 0:
+                seconds = min(5.0, round(duration, 2))
             scenes.append({"text": text, "duration": seconds})
             remaining -= seconds
         job_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         with db() as connection:
-            connection.execute("INSERT INTO video_jobs(id,workspace_id,story_id,status,resolution,duration,estimate_usd,scenes_json,interactions_json,clips_json,error,created_at,updated_at,provider,provider_job_id) VALUES(?,?,?,'starting',?,?,?,?, '[]','[]','',?,?,'json2video','')", (job_id, identity["workspace_id"], story_id, resolution, duration, estimate, json.dumps(scenes), now, now))
+            connection.execute("INSERT INTO video_jobs(id,workspace_id,story_id,status,resolution,duration,estimate_usd,scenes_json,interactions_json,clips_json,error,created_at,updated_at,provider,provider_job_id) VALUES(?,?,?,'starting',?,?,?,?, '[]','[]','',?,?,'runway_json2video','')", (job_id, identity["workspace_id"], story_id, resolution, duration, estimate, json.dumps(scenes), now, now))
         try:
-            audio_bytes = media_read(story["voiceover_path"])
-            audio_url = json2video_upload_audio(api_key, audio_bytes, story_id, job_id)
-            movie = json2video_movie_payload(story["title"], scenes, audio_url, resolution, story_id)
-            result = json2video_api(api_key, "movies", "POST", movie, timeout=60)
-            project_id = str(result.get("project", ""))
-            if not result.get("success") or len(project_id) != 16:
-                raise RuntimeError(result.get("message") or "JSON2Video did not return a render project ID.")
+            cast = json.loads(story["characters_json"] or "[]")
+            prompt = runway_scene_prompt(story["title"], scenes[0]["text"], cast, 1, len(scenes))
+            task_id = runway_start_scene(prompt)
         except RuntimeError as error:
             with db() as connection:
                 connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=?", (str(error)[:600], datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
             return self.send_json({"error": str(error)}, 502)
         with db() as connection:
-            connection.execute("UPDATE video_jobs SET status='running',provider_job_id=?,updated_at=? WHERE id=? AND workspace_id=?", (project_id, datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
-        return self.send_json({"id": job_id, "status": "running", "done": 0, "total": len(scenes), "resolution": resolution, "provider": "json2video"}, 202)
+            connection.execute("UPDATE video_jobs SET status='running',interactions_json=?,updated_at=? WHERE id=? AND workspace_id=?", (json.dumps([{"task_id": task_id}]), datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+        return self.send_json({"id": job_id, "status": "running", "done": 0, "total": len(scenes), "resolution": resolution, "provider": "runway_json2video"}, 202)
 
     def cancel_all_video_jobs(self, identity):
         with db() as connection:
@@ -978,7 +1043,7 @@ class Handler(SimpleHTTPRequestHandler):
                 continue
             cancelled += 1
             story_ids.append(job["story_id"])
-            if job["provider"] == "json2video":
+            if job["provider"] in ("json2video", "runway_json2video"):
                 provider_cancel_unavailable += 1
             elif api_key:
                 for interaction_id in json.loads(job["interactions_json"] or "[]"):
@@ -1028,6 +1093,82 @@ class Handler(SimpleHTTPRequestHandler):
                 failed = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job["id"], identity["workspace_id"])).fetchone()
             return self.send_json(video_job_response(failed))
 
+    def advance_runway_video_job(self, identity, job, story):
+        runway_key = os.environ.get("RUNWAYML_API_SECRET")
+        json2video_key = os.environ.get("JSON2VIDEO_API_KEY")
+        if not runway_key:
+            return self.send_json({"error": "RUNWAYML_API_SECRET is not configured on the backend."}, 503)
+        if not json2video_key:
+            return self.send_json({"error": "JSON2VIDEO_API_KEY is not configured on the backend."}, 503)
+        scenes = json.loads(job["scenes_json"] or "[]")
+        clips = json.loads(job["clips_json"] or "[]")
+        tasks = json.loads(job["interactions_json"] or "[]")
+        try:
+            if len(tasks) > len(clips):
+                scene_index = len(clips)
+                active_task = tasks[scene_index]
+                if active_task.get("video_url"):
+                    raise RuntimeError("A scene is already complete. Reopen the story and resume generation.")
+                task = runway_get_task(active_task["task_id"])
+                state = str(runway_value(task, "status", "PENDING")).upper()
+                if state in ("PENDING", "THROTTLED", "RUNNING"):
+                    return self.send_json(video_job_response(job))
+                if state in ("FAILED", "CANCELED"):
+                    detail = runway_value(task, "failure") or runway_value(task, "error") or ""
+                    raise RuntimeError("Runway could not generate scene %d%s. Start a new generation to retry." % (scene_index + 1, (": " + str(detail)) if detail else ""))
+                if state != "SUCCEEDED":
+                    return self.send_json(video_job_response(job))
+                output = runway_value(task, "output", []) or []
+                video_url = output[0] if output else ""
+                if isinstance(video_url, dict):
+                    video_url = video_url.get("url") or video_url.get("uri") or ""
+                parsed = urllib.parse.urlparse(str(video_url))
+                if parsed.scheme != "https" or not parsed.netloc:
+                    raise RuntimeError("Runway completed scene %d without a valid video URL." % (scene_index + 1))
+                request = urllib.request.Request(video_url, headers={"User-Agent": "ReenRunway/1.0"})
+                with urllib.request.urlopen(request, timeout=90) as response:
+                    video_bytes = response.read(100_000_001)
+                if not video_bytes or len(video_bytes) > 100_000_000 or b"ftyp" not in video_bytes[:32]:
+                    raise RuntimeError("Runway returned an invalid or oversized MP4 for scene %d." % (scene_index + 1))
+                clip_path = media_upload(identity["workspace_id"], job["story_id"], "runway_%s_%02d.mp4" % (job["id"].replace("-", ""), scene_index + 1), video_bytes, "video/mp4")
+                asset_url = json2video_upload_video(json2video_key, video_bytes, job["story_id"], job["id"], scene_index + 1)
+                clips.append(clip_path)
+                tasks[scene_index] = {"task_id": active_task["task_id"], "video_url": asset_url}
+                with db() as connection:
+                    connection.execute("UPDATE video_jobs SET clips_json=?,interactions_json=?,updated_at=? WHERE id=? AND workspace_id=? AND status='running'", (json.dumps(clips), json.dumps(tasks), datetime.now(timezone.utc).isoformat(), job["id"], identity["workspace_id"]))
+                job = dict(job)
+                job["clips_json"], job["interactions_json"] = json.dumps(clips), json.dumps(tasks)
+            if len(clips) < len(scenes):
+                scene_index = len(clips)
+                cast = json.loads(story["characters_json"] or "[]") if story else []
+                prompt = runway_scene_prompt(story["title"] if story else "Story", scenes[scene_index]["text"], cast, scene_index + 1, len(scenes))
+                task_id = runway_start_scene(prompt)
+                tasks.append({"task_id": task_id})
+                with db() as connection:
+                    connection.execute("UPDATE video_jobs SET interactions_json=?,updated_at=? WHERE id=? AND workspace_id=? AND status='running'", (json.dumps(tasks), datetime.now(timezone.utc).isoformat(), job["id"], identity["workspace_id"]))
+                with db() as connection:
+                    current = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job["id"], identity["workspace_id"])).fetchone()
+                return self.send_json(video_job_response(current))
+            if len(tasks) < len(scenes) or any(not task.get("video_url") for task in tasks):
+                return self.send_json(video_job_response(job))
+            audio_url = json2video_upload_audio(json2video_key, media_read(story["voiceover_path"]), job["story_id"], job["id"])
+            movie = json2video_footage_payload(scenes, [task["video_url"] for task in tasks], audio_url, job["resolution"], job["story_id"])
+            result = json2video_api(json2video_key, "movies", "POST", movie, timeout=60)
+            project_id = str(result.get("project", ""))
+            if not result.get("success") or len(project_id) != 16:
+                raise RuntimeError(result.get("message") or "JSON2Video did not return an assembly project ID.")
+            with db() as connection:
+                connection.execute("UPDATE video_jobs SET status='assembling',provider_job_id=?,updated_at=? WHERE id=? AND workspace_id=? AND status='running'", (project_id, datetime.now(timezone.utc).isoformat(), job["id"], identity["workspace_id"]))
+                current = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job["id"], identity["workspace_id"])).fetchone()
+            return self.send_json(video_job_response(current))
+        except Exception as error:
+            print("[reen] Runway video job failed:", repr(error))
+            with db() as connection:
+                connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=? AND status IN ('starting','running','assembling')", (str(error)[:600] or "Runway video generation failed.", datetime.now(timezone.utc).isoformat(), job["id"], identity["workspace_id"]))
+            with db() as connection:
+                failed = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job["id"], identity["workspace_id"])).fetchone()
+            return self.send_json(video_job_response(failed))
+
     def gemini_scene_prompt(self, title, narration, cast, index, total):
         return ("Generate a cinematic live-action story scene for a YouTube documentary. Scene %d of %d. "
                 "Show real human characters physically acting out the narrated beat; natural movement, expressive faces, "
@@ -1046,6 +1187,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(video_job_response(job))
         if job["provider"] == "json2video":
             return self.advance_json2video_job(identity, job, story)
+        if job["provider"] == "runway_json2video":
+            if job["status"] == "assembling":
+                return self.advance_json2video_job(identity, job, story)
+            return self.advance_runway_video_job(identity, job, story)
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
             return self.send_json({"error": "GEMINI_API_KEY is not configured on the backend."}, 503)

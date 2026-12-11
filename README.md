@@ -30,13 +30,13 @@ Then open <http://127.0.0.1:8765>. Stop the app with Ctrl+C. Local Reen stores d
 - Story discovery through Google News RSS, with source names, dates, snippets, and links.
 - Selecting a story lead creates a workspace story and requests a script based on the chosen niche, audience, language, format, and source.
 - Story studio with editable script, cast choices, voice style, and local calendar planning.
-- AI narration through ElevenLabs and JSON2Video-rendered motion graphics. Reen builds an explanatory scene sequence from the story script, adds the ElevenLabs narration, and stores the finished MP4 privately before showing preview, download, and YouTube publishing controls.
-- JSON2Video renders asynchronously. Reen polls the render job, copies the finished MP4 into the private Vercel Blob store, and resumes an active job when its story is reopened. Piston and engine stories use a dedicated four-stroke animated diagram; other stories use a branded explainer-card style.
+- AI footage generation through Runway's Python SDK, narration through ElevenLabs, and final video assembly through JSON2Video. Reen creates short live-action clips from the story beats, joins them with the saved narration, and stores both preview clips and the finished MP4 privately.
+- Video generation runs asynchronously. Reen polls each Runway task, saves each completed scene, sends it to JSON2Video for assembly, and resumes an active job when its story is reopened. Scene previews appear as they finish.
 - Generated scripts require `OPENAI_API_KEY`; Reen now reports when it is missing instead of returning placeholder script text. Optionally set `OPENAI_MODEL`; the default is `gpt-6.2-sol`.
 - Generate an AI voiceover for a complete narration with ElevenLabs. Set `ELEVENLABS_API_KEY` on the backend; optionally configure `ELEVENLABS_VOICE_ID` and `ELEVENLABS_MODEL`.
-For example, start Reen with AI drafting and video enabled by setting the backend keys in the shell before launch: `OPENAI_API_KEY="your-key" ELEVENLABS_API_KEY="your-key" JSON2VIDEO_API_KEY="your-key" python3 backend/app.py`. Keys stay on the backend and are not sent to the browser. JSON2Video renders motion graphics and supplied media; it does not generate AI live-action footage or characters.
+For example, start Reen with AI drafting and video enabled by setting the backend keys in the shell before launch: `OPENAI_API_KEY="your-key" ELEVENLABS_API_KEY="your-key" RUNWAYML_API_SECRET="your-key" JSON2VIDEO_API_KEY="your-key" python3 backend/app.py`. Keys stay on the backend and are not sent to the browser. Runway generates the moving footage; JSON2Video assembles generated clips, narration, and the final MP4. Each service bills its own account usage.
 
-Discovery currently returns recent news matches. It does not measure YouTube views or search volume, and the feed may be unavailable offline. Reen labels these as research leads; check the linked reporting and verify claims before publishing. JSON2Video renders the complete animated explainer from the voiceover and script beats. Reen supports per-user YouTube authorization and publishing a reviewed video; unattended scheduled upload is not implemented yet.
+Discovery currently returns recent news matches. It does not measure YouTube views or search volume, and the feed may be unavailable offline. Reen labels these as research leads; check the linked reporting and verify claims before publishing. Reen supports per-user YouTube authorization and publishing a reviewed video; unattended scheduled upload is not implemented yet.
 
 Google sign-in uses an OpenID Connect authorization-code flow. Password accounts still need email verification and password reset; team invitations, workspace switching, and abuse controls also remain before public launch. The local HTTP server is for development only; do not expose it directly to the public internet.
 
@@ -54,6 +54,7 @@ Connect a Neon PostgreSQL database and a **private** Vercel Blob store to the pr
 - `OPENAI_API_KEY` — optional, for niche and script generation.
 - `ELEVENLABS_API_KEY` — optional, for voiceover generation.
 - `JSON2VIDEO_API_KEY` — required for video generation. Create an API key in the JSON2Video dashboard and store it as a backend environment variable. The account’s render credits and plan determine usage; free-tier output may include a watermark.
+- `RUNWAYML_API_SECRET` — required to generate live-action scene clips. Create a key in the Runway Developer Portal and store it as a backend environment variable. Runway API generations use account credits; current developer onboarding lists a $10 minimum credit purchase. Optionally set `RUNWAY_VIDEO_MODEL` (default `seedance2_5`).
 - `ELEVENLABS_VOICE_ID` and `ELEVENLABS_MODEL` — optional voice settings.
 
 The API creates its PostgreSQL tables at startup. Never commit connection strings or service keys. After saving the Vercel settings, redeploy the project. Local development continues to use SQLite and the local media folder.
