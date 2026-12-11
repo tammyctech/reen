@@ -512,12 +512,24 @@ def compose_video_job(job, workspace_id, story):
 
 
 def extract_narration(script):
+    script = str(script or "")
     match = re.search(r"VIDEO SCRIPT\s*[—-]\s*NARRATION ONLY\s*\n(.*?)\nEND NARRATION", script, re.I | re.S)
     if match:
-        return match.group(1).strip()
+        script = match.group(1)
     if script.lstrip().upper().startswith("WORKING TITLE"):
         return ""
-    return script.strip()
+    speaker_label = re.compile(r"^\s*(?:\*\*)?(?:narrator|voice[- ]?over|voiceover|host|speaker|storyteller|historian|investigator|local\s+witness|local\s+guide|story\s+subject)(?:\*\*)?(?:\s+(?:says|speaks|reads)\b\s*[:,—–-]?\s*|\s*[:,—–-]\s*)", re.I)
+    nonspoken_headings = {"working title", "channel niche", "intended audience", "editorial angle", "story outline", "research leads", "fact check notes", "fact-check notes", "sources", "references", "end narration"}
+    spoken_lines = []
+    for line in str(script).replace("\r\n", "\n").splitlines():
+        line = re.sub(r"^\s*(?:[-*•]\s+|\d+[.)]\s+)", "", line)
+        line = re.sub(r"^\s*#{1,6}\s*", "", line)
+        if line.strip().rstrip(":").strip().lower() in nonspoken_headings:
+            continue
+        line = speaker_label.sub("", line).strip()
+        if line:
+            spoken_lines.append(line)
+    return "\n".join(spoken_lines).strip()
 
 
 def password_hash(password):
@@ -1632,7 +1644,7 @@ class Handler(SimpleHTTPRequestHandler):
             "SELECTED CHARACTERS / ROLES: " + character_line + "\n"
             "First establish why this particular story matters to this niche and audience. Make that connection clear in the hook, framing, examples, and takeaway; do not merely mention the niche in the introduction. If the topic or sources do not meaningfully fit the niche, say so and suggest a better niche-relevant angle instead of forcing a connection. Use an engaging but accurate narrative voice suited to the audience and format.\n\n"
             "RESEARCH LEADS (unverified; they are not proof):\n" + source_text + "\n\n"
-            "Return these sections exactly: WORKING TITLE; NICHE-SPECIFIC ANGLE; VIDEO SCRIPT — NARRATION ONLY; the complete spoken narration; END NARRATION; FACT-CHECK NOTES (NOT NARRATED). Do not put headings, stage directions, or fact-check notes inside the narration delimiters. Match the requested runtime as closely as the format allows. Cite relevant source URLs in fact-check notes, not in spoken narration. Never invent facts, dates, quotes, or source details. Mark uncertain claims for verification. Do not copy or closely paraphrase source wording. Add original context and commentary."
+            "Return these sections exactly: WORKING TITLE; NICHE-SPECIFIC ANGLE; VIDEO SCRIPT — NARRATION ONLY; the complete spoken narration; END NARRATION; FACT-CHECK NOTES (NOT NARRATED). Inside narration delimiters write spoken words only: never add speaker cues such as 'Narrator says:' or 'Narrator:', headings, stage directions, or fact-check notes. Match the requested runtime as closely as the format allows. Cite relevant source URLs in fact-check notes, not in spoken narration. Never invent facts, dates, quotes, or source details. Mark uncertain claims for verification. Do not copy or closely paraphrase source wording. Add original context and commentary."
         )
         key = os.environ.get("OPENAI_API_KEY")
         if not key:
