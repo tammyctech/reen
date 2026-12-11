@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 import http.cookies
+import html
 import time
 import urllib.parse
 import urllib.request
@@ -95,7 +96,9 @@ def init_db():
             c.execute("CREATE TABLE IF NOT EXISTS youtube_channels (user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, channel_id TEXT NOT NULL, channel_title TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, expires_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS settings (workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(workspace_id,key))")
             c.execute("CREATE TABLE IF NOT EXISTS stories (id BIGSERIAL PRIMARY KEY, workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, title TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'Long-form · 6–8 minutes', status TEXT NOT NULL DEFAULT 'Idea', sources TEXT NOT NULL DEFAULT '[]', script TEXT NOT NULL DEFAULT '', publish_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, voiceover_path TEXT NOT NULL DEFAULT '', video_path TEXT NOT NULL DEFAULT '', characters_json TEXT NOT NULL DEFAULT '[]', voice_style TEXT NOT NULL DEFAULT 'documentary')")
-            c.execute("CREATE TABLE IF NOT EXISTS video_jobs (id TEXT PRIMARY KEY, workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, story_id BIGINT NOT NULL REFERENCES stories(id) ON DELETE CASCADE, status TEXT NOT NULL, resolution TEXT NOT NULL, duration REAL NOT NULL, estimate_usd REAL NOT NULL, scenes_json TEXT NOT NULL, interactions_json TEXT NOT NULL DEFAULT '[]', clips_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS video_jobs (id TEXT PRIMARY KEY, workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, story_id BIGINT NOT NULL REFERENCES stories(id) ON DELETE CASCADE, status TEXT NOT NULL, resolution TEXT NOT NULL, duration REAL NOT NULL, estimate_usd REAL NOT NULL, scenes_json TEXT NOT NULL, interactions_json TEXT NOT NULL DEFAULT '[]', clips_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, provider TEXT NOT NULL DEFAULT 'gemini', provider_job_id TEXT NOT NULL DEFAULT '')")
+            c.execute("ALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'gemini'")
+            c.execute("ALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS provider_job_id TEXT NOT NULL DEFAULT ''")
             defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "true"}
             for workspace in c.execute("SELECT id FROM workspaces").fetchall():
                 for key, value in defaults.items():
@@ -119,7 +122,12 @@ def init_db():
             c.execute("INSERT INTO settings(workspace_id,key,value) SELECT 1,key,value FROM settings_legacy")
             c.execute("DROP TABLE settings_legacy")
         c.execute("CREATE TABLE IF NOT EXISTS stories (id INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id INTEGER NOT NULL REFERENCES workspaces(id), title TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'Long-form · 6–8 minutes', status TEXT NOT NULL DEFAULT 'Idea', sources TEXT NOT NULL DEFAULT '[]', script TEXT NOT NULL DEFAULT '', publish_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
-        c.execute("CREATE TABLE IF NOT EXISTS video_jobs (id TEXT PRIMARY KEY, workspace_id INTEGER NOT NULL REFERENCES workspaces(id), story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE, status TEXT NOT NULL, resolution TEXT NOT NULL, duration REAL NOT NULL, estimate_usd REAL NOT NULL, scenes_json TEXT NOT NULL, interactions_json TEXT NOT NULL DEFAULT '[]', clips_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS video_jobs (id TEXT PRIMARY KEY, workspace_id INTEGER NOT NULL REFERENCES workspaces(id), story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE, status TEXT NOT NULL, resolution TEXT NOT NULL, duration REAL NOT NULL, estimate_usd REAL NOT NULL, scenes_json TEXT NOT NULL, interactions_json TEXT NOT NULL DEFAULT '[]', clips_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, provider TEXT NOT NULL DEFAULT 'gemini', provider_job_id TEXT NOT NULL DEFAULT '')")
+        video_cols = [r[1] for r in c.execute("PRAGMA table_info(video_jobs)")]
+        if "provider" not in video_cols:
+            c.execute("ALTER TABLE video_jobs ADD COLUMN provider TEXT NOT NULL DEFAULT 'gemini'")
+        if "provider_job_id" not in video_cols:
+            c.execute("ALTER TABLE video_jobs ADD COLUMN provider_job_id TEXT NOT NULL DEFAULT ''")
         story_cols = [r[1] for r in c.execute("PRAGMA table_info(stories)")]
         if "workspace_id" not in story_cols:
             c.execute("ALTER TABLE stories ADD COLUMN workspace_id INTEGER NOT NULL DEFAULT 1 REFERENCES workspaces(id)")
@@ -205,12 +213,81 @@ def media_delete(storage_path):
         pass
 
 
-def video_cost(duration, resolution):
-    rate = {"360p": 0.023, "720p": 0.07}[resolution]
-    seconds = max(3, int(duration + 0.999))
-    clips = max(1, (seconds + 14) // 15)
-    generated_seconds = (clips - 1) * 15 + max(3, seconds - (clips - 1) * 15)
-    return clips, generated_seconds, round(generated_seconds * rate, 2)
+def json2video_api(api_key, path, method="GET", body=None, timeout=45):
+    headers = {"x-api-key": api_key, "Accept": "application/json"}
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request("https://api.json2video.com/v2/" + path.lstrip("/"), data=payload, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(2_000_000)
+    except urllib.error.HTTPError as error:
+        detail = error.read(1600).decode("utf-8", "replace")
+        print("[reen] JSON2Video API request failed:", error.code, detail)
+        raise RuntimeError("JSON2Video request failed (HTTP %d). Check the API key, account credits, and render settings." % error.code) from error
+    except urllib.error.URLError as error:
+        raise RuntimeError("Could not reach JSON2Video. Try again shortly.") from error
+    try:
+        return json.loads(raw or b"{}")
+    except json.JSONDecodeError as error:
+        raise RuntimeError("JSON2Video returned an unreadable response.") from error
+
+
+def json2video_upload_audio(api_key, audio, story_id, job_id):
+    name = "reen-story-%s-%s.mp3" % (story_id, job_id.replace("-", ""))
+    result = json2video_api(api_key, "media/file", "POST", {"name": name, "contentType": "audio/mpeg", "size": len(audio), "folder": "temp"})
+    upload_url, file_url = result.get("uploadUrl"), result.get("fileUrl")
+    if not upload_url or not file_url:
+        raise RuntimeError("JSON2Video did not provide an audio upload URL.")
+    request = urllib.request.Request(upload_url, data=audio, headers={"Content-Type": "audio/mpeg"}, method="PUT")
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            response.read(1024)
+    except (urllib.error.HTTPError, urllib.error.URLError) as error:
+        print("[reen] JSON2Video audio upload failed:", repr(error))
+        raise RuntimeError("Could not upload narration to JSON2Video.") from error
+    return file_url
+
+
+def json2video_scene_html(title, narration, index, total):
+    title = html.escape(str(title)[:90])
+    narration = html.escape(" ".join(str(narration).split())[:190])
+    topic = (title + " " + narration).lower()
+    stage_names = ("INTAKE", "COMPRESSION", "POWER", "EXHAUST")
+    if re.search(r"piston|engine|cylinder|combustion|four.strokes?", topic):
+        stage = stage_names[(index - 1) % len(stage_names)]
+        piston_y = (270, 205, 270, 205)[(index - 1) % 4]
+        valve_left = "#52c5e8" if stage == "INTAKE" else "#eaf0f2"
+        valve_right = "#ef815e" if stage == "EXHAUST" else "#eaf0f2"
+        flame = '<path d="M870 250 C835 220 855 185 880 170 C874 205 918 202 902 245 Z" fill="#ffb44b"><animate attributeName="opacity" values=".25;1;.25" dur=".8s" repeatCount="indefinite"/></path>' if stage == "POWER" else ""
+        return """<html><head><style>*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 70%% 45%%,#16354a,#08131d 68%%);font-family:Arial,sans-serif;color:#edf4f4}.wrap{width:1280px;height:720px;padding:62px 72px;position:relative;overflow:hidden}.eyebrow{color:#61d1dc;font-size:18px;letter-spacing:5px;font-weight:bold}.title{font-size:46px;line-height:1.08;margin:23px 0 16px;max-width:500px;font-weight:700}.copy{font-size:22px;line-height:1.42;color:#b7cbd2;max-width:500px}.stage{margin-top:32px;color:#ffcf72;letter-spacing:4px;font-weight:bold;font-size:17px}.diagram{position:absolute;right:58px;top:40px;width:650px;height:630px}.tag{position:absolute;bottom:45px;right:72px;color:#75909b;font-size:13px;letter-spacing:2px}</style></head><body><div class="wrap"><div class="eyebrow">MECHANICS · SCENE %02d / %02d</div><div class="title">%s</div><div class="copy">%s</div><div class="stage">%s STROKE</div><svg class="diagram" viewBox="0 0 650 630"><defs><linearGradient id="cyl" x2="0" y2="1"><stop stop-color="#315a6c"/><stop offset="1" stop-color="#132c3a"/></linearGradient></defs><rect x="164" y="88" width="322" height="430" rx="28" fill="url(#cyl)" stroke="#87aeba" stroke-width="5"/><path d="M205 108H445" stroke="#c9dce0" stroke-width="9" stroke-linecap="round"/><path d="M265 60v56m118-56v56" stroke="%s" stroke-width="20" stroke-linecap="round"/><circle cx="265" cy="61" r="23" fill="%s"/><circle cx="383" cy="61" r="23" fill="%s"/><rect x="200" y="%d" width="250" height="92" rx="18" fill="#91b7c1" stroke="#e0f2f0" stroke-width="5"><animate attributeName="y" values="%d;%d;%d" dur="3s" repeatCount="indefinite"/></rect><path d="M325 %dL340 500" stroke="#f0bd62" stroke-width="22" stroke-linecap="round"><animate attributeName="d" values="M325 %dL340 500;M325 %dL340 500;M325 %dL340 500" dur="3s" repeatCount="indefinite"/></path><circle cx="340" cy="530" r="58" fill="#253f4b" stroke="#f0bd62" stroke-width="14"/><circle cx="340" cy="530" r="13" fill="#f0bd62"/><path d="M325 530h-90" stroke="#f0bd62" stroke-width="12" stroke-linecap="round"/><path d="M232 530a108 108 0 1 1 10 42" fill="none" stroke="#567884" stroke-width="5" stroke-dasharray="9 12"/>%s<text x="102" y="590" fill="#9eb6bf" font-size="17">CRANKSHAFT ROTATION</text><text x="495" y="130" fill="#88a8b2" font-size="17">INTAKE</text><text x="495" y="166" fill="#88a8b2" font-size="17">EXHAUST</text><path d="M470 129h-28m28 36h-28" stroke="#88a8b2" stroke-width="3"/><path d="M232 218v48m0 0-13-18m13 18 13-18" stroke="#50d1ed" stroke-width="8" fill="none"/><text x="32" y="246" fill="#50d1ed" font-size="18">AIR / FUEL</text></svg><div class="tag">ILLUSTRATIVE MOTION GRAPHIC · NOT TO SCALE</div></div></body></html>""" % (index, total, title, narration, stage, valve_left, valve_left, valve_right, piston_y, piston_y, piston_y + 42, piston_y, piston_y + 92, piston_y + 92, piston_y + 42, piston_y + 92, flame)
+    accent = ("#73d4c0", "#88b9ff", "#ffc576", "#f28f9a")[(index - 1) % 4]
+    return """<html><head><style>*{box-sizing:border-box}body{margin:0;background:#09151c;color:#ecf4f3;font-family:Arial,sans-serif}.canvas{width:1280px;height:720px;padding:66px 78px;position:relative;overflow:hidden;background:radial-gradient(ellipse at 78%% 50%%,#163142 0,#0a1922 54%%,#071118 100%%)}.grid{position:absolute;inset:0;opacity:.15;background-image:linear-gradient(#8bb0bb 1px,transparent 1px),linear-gradient(90deg,#8bb0bb 1px,transparent 1px);background-size:54px 54px;mask-image:linear-gradient(90deg,transparent,black)}.eyebrow{position:relative;color:%s;font-size:17px;letter-spacing:5px;font-weight:bold}.title{position:relative;margin-top:28px;font-size:46px;max-width:700px;line-height:1.08}.copy{position:relative;margin-top:24px;color:#bdcbd1;font-size:24px;line-height:1.45;max-width:680px}.orb{position:absolute;right:180px;top:172px;width:270px;height:270px;border:2px solid %s;border-radius:50%%;opacity:.78;box-shadow:0 0 48px %s55,inset 0 0 45px %s22;animation:float 5s ease-in-out infinite}.orb:before,.orb:after{content:'';position:absolute;border:1px solid %s;border-radius:50%%;inset:34px;animation:spin 12s linear infinite}.orb:after{inset:76px;border-style:dashed;animation-direction:reverse}.core{position:absolute;left:50%%;top:50%%;width:34px;height:34px;transform:translate(-50%%,-50%%);border-radius:50%%;background:%s;box-shadow:0 0 35px %s}.lines{position:absolute;right:86px;bottom:78px;display:flex;align-items:end;gap:10px;height:100px}.lines i{display:block;width:10px;border-radius:7px;background:%s;opacity:.8;animation:pulse 1.6s ease-in-out infinite alternate}.lines i:nth-child(2n){animation-delay:.4s}.lines i:nth-child(3n){animation-delay:.8s}.count{position:absolute;right:80px;top:72px;color:#8ba0aa;font-size:14px;letter-spacing:3px}@keyframes float{50%%{transform:translateY(-13px) scale(1.025)}}@keyframes spin{to{transform:rotate(360deg)}}@keyframes pulse{to{height:90%%;opacity:.4}}</style></head><body><div class="canvas"><div class="grid"></div><div class="eyebrow">REEN EXPLAINER · %02d</div><div class="title">%s</div><div class="copy">%s</div><div class="orb"><div class="core"></div></div><div class="lines">%s</div><div class="count">SCENE %d / %d</div></div></body></html>""" % (accent, accent, accent, accent, accent, accent, accent, accent, index, title, narration, "".join("<i style='height:%d%%'></i>" % (28 + ((index * 17 + j * 23) % 64)) for j in range(9)), index, total)
+
+
+def json2video_movie_payload(title, scenes, audio_url, resolution, story_id):
+    movie_scenes = [{"duration": scene["duration"], "background-color": "#09151c", "elements": [{"type": "html", "html": json2video_scene_html(title, scene["text"], index + 1, len(scenes)), "width": 1280, "height": 720, "duration": scene["duration"], "cache": False}]} for index, scene in enumerate(scenes)]
+    return {"resolution": "sd" if resolution == "360p" else "hd", "quality": "medium", "cache": False, "scenes": movie_scenes, "elements": [{"type": "audio", "src": audio_url, "duration": -2, "volume": 1}], "client-data": {"product": "Reen", "story_id": story_id}}
+
+
+def json2video_status(api_key, project_id):
+    query = urllib.parse.urlencode({"project": project_id, "format": "simple"})
+    data = json2video_api(api_key, "movies?" + query, "GET")
+    movie = data.get("movie") or {}
+    if not movie:
+        raise RuntimeError(data.get("message") or "JSON2Video did not return the render status.")
+    return movie
+
+
+def json2video_render_result(api_key, project_id):
+    movie = json2video_status(api_key, project_id)
+    if movie.get("status") == "error":
+        raise RuntimeError(movie.get("message") or "JSON2Video could not render this movie.")
+    if movie.get("status") == "timeout":
+        raise RuntimeError("JSON2Video rendering timed out. Start a new generation to retry.")
+    return movie
 
 
 def audio_duration(audio):
@@ -303,7 +380,11 @@ def video_from_interaction(interaction):
 
 def video_job_response(job):
     clips = json.loads(job["clips_json"] or "[]")
-    return {"id": job["id"], "status": job["status"], "done": len(clips), "total": len(json.loads(job["scenes_json"] or "[]")), "scenes": ["/api/video/jobs/%s/scenes/%d" % (job["id"], index + 1) for index in range(len(clips))], "estimate_usd": job["estimate_usd"], "resolution": job["resolution"], "error": job["error"] or "", "video_url": "/api/media/%s/video" % job["story_id"] if job["status"] == "complete" else ""}
+    scenes = json.loads(job["scenes_json"] or "[]")
+    provider = job["provider"]
+    done = len(scenes) if provider == "json2video" and job["status"] == "complete" else (0 if provider == "json2video" else len(clips))
+    previews = ["/api/video/jobs/%s/scenes/%d" % (job["id"], index + 1) for index in range(len(clips))] if provider == "gemini" else []
+    return {"id": job["id"], "status": job["status"], "provider": provider, "done": done, "total": len(scenes), "scenes": previews, "resolution": job["resolution"], "error": job["error"] or "", "video_url": "/api/media/%s/video" % job["story_id"] if job["status"] == "complete" else ""}
 
 
 def cleanup_video_clips(job):
@@ -833,9 +914,9 @@ class Handler(SimpleHTTPRequestHandler):
         resolution = str(data.get("resolution", "360p"))
         if resolution not in ("360p", "720p"):
             return self.send_json({"error": "Choose 360p or 720p video quality."}, 400)
-        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        api_key = os.environ.get("JSON2VIDEO_API_KEY")
         if not api_key:
-            return self.send_json({"error": "AI video generation needs GEMINI_API_KEY in the Reen backend environment."}, 503)
+            return self.send_json({"error": "Video rendering needs JSON2VIDEO_API_KEY in the Reen backend environment."}, 503)
         with db() as connection:
             story = connection.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (story_id, identity["workspace_id"])).fetchone()
             active = connection.execute("SELECT * FROM video_jobs WHERE story_id=? AND workspace_id=? AND status IN ('starting','running','assembling') ORDER BY created_at DESC LIMIT 1", (story_id, identity["workspace_id"])).fetchone()
@@ -854,44 +935,42 @@ class Handler(SimpleHTTPRequestHandler):
             duration = audio_duration(media_read(story["voiceover_path"]))
         except RuntimeError as error:
             return self.send_json({"error": str(error)}, 503)
-        count, _, estimate = video_cost(duration, resolution)
+        count = max(4, min(30, int((duration + 14) // 15)))
+        estimate = 0.0
         chunks = split_video_narration(narration, count)
         scenes, remaining = [], duration
-        for text in chunks:
-            seconds = min(15, max(3, int(remaining + 0.999)))
+        for index, text in enumerate(chunks):
+            seconds = round(remaining, 2) if index == len(chunks) - 1 else round(duration / count, 2)
             scenes.append({"text": text, "duration": seconds})
             remaining -= seconds
         job_id = str(uuid.uuid4())
-        characters = json.loads(story["characters_json"] or "[]")
-        cast = ", ".join(characters) or "Narrator and story subject"
         now = datetime.now(timezone.utc).isoformat()
         with db() as connection:
-            connection.execute("INSERT INTO video_jobs(id,workspace_id,story_id,status,resolution,duration,estimate_usd,scenes_json,interactions_json,clips_json,error,created_at,updated_at) VALUES(?,?,?,'starting',?,?,?,?, '[]','[]','',?,?)", (job_id, identity["workspace_id"], story_id, resolution, duration, estimate, json.dumps(scenes), now, now))
-        interactions = []
+            connection.execute("INSERT INTO video_jobs(id,workspace_id,story_id,status,resolution,duration,estimate_usd,scenes_json,interactions_json,clips_json,error,created_at,updated_at,provider,provider_job_id) VALUES(?,?,?,'starting',?,?,?,?, '[]','[]','',?,?,'json2video','')", (job_id, identity["workspace_id"], story_id, resolution, duration, estimate, json.dumps(scenes), now, now))
         try:
-            for index, scene in enumerate(scenes[:3]):
-                prompt = self.gemini_scene_prompt(story["title"], scene["text"], cast, index + 1, len(scenes))
-                interactions.append(gemini_interaction(api_key, prompt, scene["duration"], resolution))
-                with db() as connection:
-                    connection.execute("UPDATE video_jobs SET status='running',interactions_json=?,updated_at=? WHERE id=? AND workspace_id=?", (json.dumps(interactions), datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+            audio_bytes = media_read(story["voiceover_path"])
+            audio_url = json2video_upload_audio(api_key, audio_bytes, story_id, job_id)
+            movie = json2video_movie_payload(story["title"], scenes, audio_url, resolution, story_id)
+            result = json2video_api(api_key, "movies", "POST", movie, timeout=60)
+            project_id = str(result.get("project", ""))
+            if not result.get("success") or len(project_id) != 16:
+                raise RuntimeError(result.get("message") or "JSON2Video did not return a render project ID.")
         except RuntimeError as error:
-            if not interactions:
-                with db() as connection:
-                    connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=?", (str(error)[:600], datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
-                return self.send_json({"error": str(error)}, 502)
-            print("[reen] limited initial Gemini video concurrency:", repr(error))
+            with db() as connection:
+                connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=?", (str(error)[:600], datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+            return self.send_json({"error": str(error)}, 502)
         with db() as connection:
-            connection.execute("UPDATE video_jobs SET status='running',updated_at=? WHERE id=? AND workspace_id=?", (datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
-        return self.send_json({"id": job_id, "status": "running", "done": 0, "total": len(scenes), "estimate_usd": estimate, "resolution": resolution}, 202)
+            connection.execute("UPDATE video_jobs SET status='running',provider_job_id=?,updated_at=? WHERE id=? AND workspace_id=?", (project_id, datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+        return self.send_json({"id": job_id, "status": "running", "done": 0, "total": len(scenes), "resolution": resolution, "provider": "json2video"}, 202)
 
     def cancel_all_video_jobs(self, identity):
         with db() as connection:
             jobs = connection.execute("SELECT * FROM video_jobs WHERE workspace_id=? AND status IN ('starting','running','assembling')", (identity["workspace_id"],)).fetchall()
         if not jobs:
-            return self.send_json({"cancelled": 0, "gemini_cancel_failures": 0, "story_ids": []})
+            return self.send_json({"cancelled": 0, "gemini_cancel_failures": 0, "provider_cancel_unavailable": 0, "story_ids": []})
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         now = datetime.now(timezone.utc).isoformat()
-        cancelled, failures, story_ids = 0, 0, []
+        cancelled, failures, provider_cancel_unavailable, story_ids = 0, 0, 0, []
         for job in jobs:
             with db() as connection:
                 result = connection.execute("UPDATE video_jobs SET status='cancelled',error='Cancelled by user.',updated_at=? WHERE id=? AND workspace_id=? AND status IN ('starting','running','assembling')", (now, job["id"], identity["workspace_id"]))
@@ -899,13 +978,55 @@ class Handler(SimpleHTTPRequestHandler):
                 continue
             cancelled += 1
             story_ids.append(job["story_id"])
-            if api_key:
+            if job["provider"] == "json2video":
+                provider_cancel_unavailable += 1
+            elif api_key:
                 for interaction_id in json.loads(job["interactions_json"] or "[]"):
                     if not gemini_cancel_interaction(api_key, interaction_id): failures += 1
             else:
                 failures += len(json.loads(job["interactions_json"] or "[]"))
             cleanup_video_clips(job)
-        return self.send_json({"cancelled": cancelled, "gemini_cancel_failures": failures, "story_ids": story_ids})
+        return self.send_json({"cancelled": cancelled, "gemini_cancel_failures": failures, "provider_cancel_unavailable": provider_cancel_unavailable, "story_ids": story_ids})
+
+    def advance_json2video_job(self, identity, job, story):
+        api_key = os.environ.get("JSON2VIDEO_API_KEY")
+        if not api_key:
+            return self.send_json({"error": "JSON2VIDEO_API_KEY is not configured on the backend."}, 503)
+        try:
+            movie = json2video_render_result(api_key, job["provider_job_id"])
+            state = movie.get("status")
+            if state in ("pending", "running"):
+                return self.send_json(video_job_response(job))
+            if state != "done":
+                raise RuntimeError(movie.get("message") or "JSON2Video could not finish rendering this video.")
+            video_url = movie.get("url", "")
+            parsed = urllib.parse.urlparse(video_url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                raise RuntimeError("JSON2Video finished without a valid MP4 download link.")
+            request = urllib.request.Request(video_url, headers={"User-Agent": "ReenVideoRenderer/1.0"})
+            with urllib.request.urlopen(request, timeout=90) as response:
+                video_bytes = response.read(150_000_001)
+            if not video_bytes or len(video_bytes) > 150_000_000 or b"ftyp" not in video_bytes[:32]:
+                raise RuntimeError("JSON2Video returned an invalid or oversized MP4 video.")
+            final_path = media_upload(identity["workspace_id"], job["story_id"], "mp4", video_bytes, "video/mp4")
+            with db() as connection:
+                connection.execute("UPDATE stories SET video_path=?,updated_at=? WHERE id=? AND workspace_id=?", (final_path, datetime.now(timezone.utc).isoformat(), job["story_id"], identity["workspace_id"]))
+                connection.execute("UPDATE video_jobs SET status='complete',updated_at=? WHERE id=? AND workspace_id=? AND status IN ('starting','running','assembling')", (datetime.now(timezone.utc).isoformat(), job["id"], identity["workspace_id"]))
+            media_delete(story["video_path"])
+            try:
+                json2video_api(api_key, "movies?" + urllib.parse.urlencode({"project": job["provider_job_id"]}), "DELETE")
+            except RuntimeError as error:
+                print("[reen] JSON2Video output cleanup deferred:", repr(error))
+            with db() as connection:
+                complete = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job["id"], identity["workspace_id"])).fetchone()
+            return self.send_json(video_job_response(complete))
+        except (RuntimeError, urllib.error.URLError, urllib.error.HTTPError) as error:
+            print("[reen] JSON2Video render failed:", repr(error))
+            with db() as connection:
+                connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=? AND status IN ('starting','running','assembling')", (str(error)[:600] or "JSON2Video render failed.", datetime.now(timezone.utc).isoformat(), job["id"], identity["workspace_id"]))
+            with db() as connection:
+                failed = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job["id"], identity["workspace_id"])).fetchone()
+            return self.send_json(video_job_response(failed))
 
     def gemini_scene_prompt(self, title, narration, cast, index, total):
         return ("Generate a cinematic live-action story scene for a YouTube documentary. Scene %d of %d. "
@@ -923,6 +1044,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json({"error": "Video job not found."}, 404)
         if job["status"] in ("complete", "failed", "cancelled"):
             return self.send_json(video_job_response(job))
+        if job["provider"] == "json2video":
+            return self.advance_json2video_job(identity, job, story)
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
             return self.send_json({"error": "GEMINI_API_KEY is not configured on the backend."}, 503)
@@ -1172,8 +1295,9 @@ class Handler(SimpleHTTPRequestHandler):
                 if not story: return self.send_json({"error": "Story not found in this workspace."}, 404)
                 if not story["voiceover_path"]: return self.send_json({"error": "Generate the ElevenLabs narration before estimating video cost."}, 400)
                 duration = audio_duration(media_read(story["voiceover_path"]))
-                count, seconds, estimate = video_cost(duration, resolution)
-                return self.send_json({"duration": duration, "clips": count, "generated_seconds": seconds, "resolution": resolution, "estimate_usd": estimate})
+                count = max(4, min(30, int((duration + 14) // 15)))
+                seconds = max(1, int(duration + 0.999))
+                return self.send_json({"duration": duration, "clips": count, "render_seconds": seconds, "estimated_credits": seconds, "resolution": resolution, "provider": "json2video"})
             if path == "/api/video/start": return self.start_video_job(identity, data)
             if path == "/api/youtube/upload/start": return self.youtube_upload_start(identity, data)
             if path == "/api/niche-ideas":
