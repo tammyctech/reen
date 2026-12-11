@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Reen API and local development server."""
 import json
+import base64
 import hashlib
 import hmac
 import os
 import re
 import secrets
 import sqlite3
+import subprocess
+import tempfile
 import http.cookies
 import time
 import urllib.parse
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
+import uuid
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,6 +30,10 @@ PORT = int(os.environ.get("REEN_PORT", "8765"))
 PASSWORD_ITERATIONS = 310000
 DISCOVERY_CACHE = {}
 DISCOVERY_CACHE_TTL = 600
+
+
+class GeminiTemporaryError(RuntimeError):
+    """A retryable network or rate-limit issue while a Gemini job is still alive."""
 
 
 class PostgresConnection:
@@ -87,6 +95,7 @@ def init_db():
             c.execute("CREATE TABLE IF NOT EXISTS youtube_channels (user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, channel_id TEXT NOT NULL, channel_title TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, expires_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS settings (workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(workspace_id,key))")
             c.execute("CREATE TABLE IF NOT EXISTS stories (id BIGSERIAL PRIMARY KEY, workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, title TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'Long-form · 6–8 minutes', status TEXT NOT NULL DEFAULT 'Idea', sources TEXT NOT NULL DEFAULT '[]', script TEXT NOT NULL DEFAULT '', publish_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, voiceover_path TEXT NOT NULL DEFAULT '', video_path TEXT NOT NULL DEFAULT '', characters_json TEXT NOT NULL DEFAULT '[]', voice_style TEXT NOT NULL DEFAULT 'documentary')")
+            c.execute("CREATE TABLE IF NOT EXISTS video_jobs (id TEXT PRIMARY KEY, workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, story_id BIGINT NOT NULL REFERENCES stories(id) ON DELETE CASCADE, status TEXT NOT NULL, resolution TEXT NOT NULL, duration REAL NOT NULL, estimate_usd REAL NOT NULL, scenes_json TEXT NOT NULL, interactions_json TEXT NOT NULL DEFAULT '[]', clips_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
             defaults = {"niche": "Unsolved history and forgotten places", "audience": "Curious adults who enjoy well-researched stories", "region": "US", "language": "English", "schedule": "Friday · 6:00 PM", "niche_selected": "true"}
             for workspace in c.execute("SELECT id FROM workspaces").fetchall():
                 for key, value in defaults.items():
@@ -110,6 +119,7 @@ def init_db():
             c.execute("INSERT INTO settings(workspace_id,key,value) SELECT 1,key,value FROM settings_legacy")
             c.execute("DROP TABLE settings_legacy")
         c.execute("CREATE TABLE IF NOT EXISTS stories (id INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id INTEGER NOT NULL REFERENCES workspaces(id), title TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'Long-form · 6–8 minutes', status TEXT NOT NULL DEFAULT 'Idea', sources TEXT NOT NULL DEFAULT '[]', script TEXT NOT NULL DEFAULT '', publish_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS video_jobs (id TEXT PRIMARY KEY, workspace_id INTEGER NOT NULL REFERENCES workspaces(id), story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE, status TEXT NOT NULL, resolution TEXT NOT NULL, duration REAL NOT NULL, estimate_usd REAL NOT NULL, scenes_json TEXT NOT NULL, interactions_json TEXT NOT NULL DEFAULT '[]', clips_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
         story_cols = [r[1] for r in c.execute("PRAGMA table_info(stories)")]
         if "workspace_id" not in story_cols:
             c.execute("ALTER TABLE stories ADD COLUMN workspace_id INTEGER NOT NULL DEFAULT 1 REFERENCES workspaces(id)")
@@ -137,7 +147,9 @@ def story_dict(r):
     d["sources"] = json.loads(d["sources"] or "[]")
     d["characters"] = json.loads(d.pop("characters_json", "[]") or "[]")
     d["has_voiceover"] = bool(d.pop("voiceover_path", ""))
-    d["has_video"] = bool(d.pop("video_path", ""))
+    video_path = d.pop("video_path", "")
+    d["has_video"] = bool(video_path)
+    d["video_type"] = "video/mp4" if str(video_path).lower().endswith(".mp4") else "video/webm"
     return d
 
 
@@ -191,6 +203,155 @@ def media_delete(storage_path):
         Path(storage_path).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def video_cost(duration, resolution):
+    rate = {"360p": 0.023, "720p": 0.07}[resolution]
+    seconds = max(3, int(duration + 0.999))
+    clips = max(1, (seconds + 14) // 15)
+    generated_seconds = (clips - 1) * 15 + max(3, seconds - (clips - 1) * 15)
+    return clips, generated_seconds, round(generated_seconds * rate, 2)
+
+
+def audio_duration(audio):
+    try:
+        import imageio_ffmpeg
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as error:
+        raise RuntimeError("Video assembly needs the bundled FFmpeg runtime. Redeploy the backend dependencies.") from error
+    with tempfile.NamedTemporaryFile(suffix=".mp3") as file:
+        file.write(audio)
+        file.flush()
+        probe = subprocess.run([ffmpeg, "-hide_banner", "-i", file.name], capture_output=True, text=True, timeout=20)
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr)
+    if not match:
+        raise RuntimeError("Could not read the narration length. Regenerate the voiceover and try again.")
+    return int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
+
+
+def split_video_narration(narration, clip_count):
+    words = narration.split()
+    if not words:
+        return []
+    return [" ".join(words[(len(words) * i) // clip_count:(len(words) * (i + 1)) // clip_count]) for i in range(clip_count)]
+
+
+def gemini_interaction(api_key, prompt, duration, resolution):
+    body = {
+        "model": os.environ.get("GEMINI_VIDEO_MODEL", "gemini-omni-1.2-flash"),
+        "background": True,
+        "store": True,
+        "input": [{"type": "text", "text": prompt}],
+        "response_format": {"type": "video", "delivery": "inline", "aspect_ratio": "16:9", "resolution": resolution, "duration": str(duration) + "s"},
+        "generation_config": {"video_config": {"task": "text_to_video"}},
+    }
+    request = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/interactions", data=json.dumps(body).encode(), headers={"x-goog-api-key": api_key, "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            result = json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        detail = error.read(1600).decode("utf-8", "replace")
+        print("[reen] Gemini video request failed:", error.code, detail)
+        if error.code == 429 or error.code >= 500:
+            raise GeminiTemporaryError("Gemini is temporarily busy. Reen will retry the scene job shortly.") from error
+        raise RuntimeError("Gemini could not start video generation. Check the API key, paid access, and model availability.") from error
+    except urllib.error.URLError as error:
+        raise GeminiTemporaryError("Gemini is temporarily unreachable. Reen will retry the scene job shortly.") from error
+    interaction_id = result.get("id")
+    if not interaction_id:
+        raise RuntimeError("Gemini did not return a video job ID.")
+    return interaction_id
+
+
+def gemini_interaction_result(api_key, interaction_id):
+    url = "https://generativelanguage.googleapis.com/v1beta/interactions/" + urllib.parse.quote(interaction_id, safe="")
+    request = urllib.request.Request(url, headers={"x-goog-api-key": api_key}, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        detail = error.read(1200).decode("utf-8", "replace")
+        print("[reen] Gemini video poll failed:", error.code, detail)
+        if error.code == 429 or error.code >= 500:
+            raise GeminiTemporaryError("Gemini is temporarily busy. Reen will retry checking this scene shortly.") from error
+        raise RuntimeError("Could not retrieve the Gemini video job. Check the API key and Gemini API access.") from error
+    except urllib.error.URLError as error:
+        raise GeminiTemporaryError("Gemini is temporarily unreachable. Reen will retry checking this scene shortly.") from error
+
+
+def video_from_interaction(interaction):
+    for step in interaction.get("steps", []):
+        for content in step.get("content", []):
+            if content.get("type") == "video" and content.get("data"):
+                try:
+                    return base64.b64decode(content["data"], validate=True)
+                except (ValueError, TypeError):
+                    break
+    return None
+
+
+def video_job_response(job):
+    return {"id": job["id"], "status": job["status"], "done": len(json.loads(job["clips_json"] or "[]")), "total": len(json.loads(job["scenes_json"] or "[]")), "estimate_usd": job["estimate_usd"], "resolution": job["resolution"], "error": job["error"] or "", "video_url": "/api/media/%s/video" % job["story_id"] if job["status"] == "complete" else ""}
+
+
+def cleanup_video_clips(job):
+    for path in json.loads(job["clips_json"] or "[]"):
+        media_delete(path)
+
+
+def compose_video_job(job, workspace_id, story):
+    try:
+        import imageio_ffmpeg
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as error:
+        raise RuntimeError("Video assembly needs the bundled FFmpeg runtime. Redeploy the backend dependencies.") from error
+    clips = json.loads(job["clips_json"] or "[]")
+    with tempfile.TemporaryDirectory(prefix="reen-video-") as folder:
+        inputs = []
+        for index, clip_path in enumerate(clips):
+            path = Path(folder) / ("scene-%03d.mp4" % index)
+            path.write_bytes(media_read(clip_path))
+            inputs.append(path)
+        voice_path = Path(folder) / "narration.mp3"
+        voice_path.write_bytes(media_read(story["voiceover_path"]))
+        output = Path(folder) / "reen-final.mp4"
+        concat_list = Path(folder) / "scenes.txt"
+        concat_list.write_text("".join("file '%s'\n" % path for path in inputs))
+        copied = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-i", str(voice_path), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)], capture_output=True, text=True, timeout=45)
+        if copied.returncode == 0 and output.exists() and output.stat().st_size:
+            final_path = media_upload(workspace_id, job["story_id"], "mp4", output.read_bytes(), "video/mp4")
+            media_delete(story["video_path"])
+            with db() as connection:
+                connection.execute("UPDATE stories SET video_path=?,updated_at=? WHERE id=? AND workspace_id=?", (final_path, datetime.now(timezone.utc).isoformat(), job["story_id"], workspace_id))
+            return
+        if output.exists(): output.unlink()
+        print("[reen] FFmpeg fast video assembly fallback:", (copied.stderr or "")[-1200:])
+        height = 360 if job["resolution"] == "360p" else 720
+        width = 640 if height == 360 else 1280
+        command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
+        for path in inputs:
+            command += ["-i", str(path)]
+        audio_index = len(inputs)
+        command += ["-i", str(voice_path)]
+        filters = []
+        labels = []
+        for index in range(len(inputs)):
+            label = "v%d" % index
+            filters.append("[%d:v:0]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=24,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[%s]" % (index, width, height, width, height, label))
+            labels.append("[" + label + "]")
+        filters.append("%sconcat=n=%d:v=1:a=0[outv]" % ("".join(labels), len(inputs)))
+        command += ["-filter_complex", ";".join(filters), "-map", "[outv]", "-map", "%d:a:0" % audio_index, "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output)]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=240)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("Combining the scenes took too long on this backend. Try 360p or shorten the story.") from error
+        if result.returncode != 0 or not output.exists() or not output.stat().st_size:
+            print("[reen] FFmpeg video assembly failed:", (result.stderr or "")[-2400:])
+            raise RuntimeError("Could not combine the Gemini scenes and narration into an MP4.")
+        final_path = media_upload(workspace_id, job["story_id"], "mp4", output.read_bytes(), "video/mp4")
+    media_delete(story["video_path"])
+    with db() as connection:
+        connection.execute("UPDATE stories SET video_path=?,updated_at=? WHERE id=? AND workspace_id=?", (final_path, datetime.now(timezone.utc).isoformat(), job["story_id"], workspace_id))
 
 
 def extract_narration(script):
@@ -655,6 +816,151 @@ class Handler(SimpleHTTPRequestHandler):
         headers = {"Set-Cookie": [self.make_session(user_id)["Set-Cookie"], clear_state]}
         return self.redirect("/", headers)
 
+    def start_video_job(self, identity, data):
+        story_id = int(data.get("id", 0))
+        resolution = str(data.get("resolution", "360p"))
+        if resolution not in ("360p", "720p"):
+            return self.send_json({"error": "Choose 360p or 720p video quality."}, 400)
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not api_key:
+            return self.send_json({"error": "AI video generation needs GEMINI_API_KEY in the Reen backend environment."}, 503)
+        with db() as connection:
+            story = connection.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (story_id, identity["workspace_id"])).fetchone()
+            active = connection.execute("SELECT id FROM video_jobs WHERE story_id=? AND workspace_id=? AND status IN ('starting','running','assembling') ORDER BY created_at DESC LIMIT 1", (story_id, identity["workspace_id"])).fetchone()
+        if not story:
+            return self.send_json({"error": "Story not found in this workspace."}, 404)
+        if not story["voiceover_path"]:
+            return self.send_json({"error": "Generate the ElevenLabs narration before creating the scene videos."}, 400)
+        if active:
+            return self.send_json({"error": "A video for this story is already generating."}, 409)
+        narration = extract_narration(story["script"] or "")
+        if not narration:
+            return self.send_json({"error": "Write a complete spoken narration before generating the video."}, 400)
+        try:
+            duration = audio_duration(media_read(story["voiceover_path"]))
+        except RuntimeError as error:
+            return self.send_json({"error": str(error)}, 503)
+        count, _, estimate = video_cost(duration, resolution)
+        chunks = split_video_narration(narration, count)
+        scenes, remaining = [], duration
+        for text in chunks:
+            seconds = min(15, max(3, int(remaining + 0.999)))
+            scenes.append({"text": text, "duration": seconds})
+            remaining -= seconds
+        job_id = str(uuid.uuid4())
+        characters = json.loads(story["characters_json"] or "[]")
+        cast = ", ".join(characters) or "Narrator and story subject"
+        now = datetime.now(timezone.utc).isoformat()
+        with db() as connection:
+            connection.execute("INSERT INTO video_jobs(id,workspace_id,story_id,status,resolution,duration,estimate_usd,scenes_json,interactions_json,clips_json,error,created_at,updated_at) VALUES(?,?,?,'starting',?,?,?,?, '[]','[]','',?,?)", (job_id, identity["workspace_id"], story_id, resolution, duration, estimate, json.dumps(scenes), now, now))
+        interactions = []
+        try:
+            for index, scene in enumerate(scenes[:3]):
+                prompt = self.gemini_scene_prompt(story["title"], scene["text"], cast, index + 1, len(scenes))
+                interactions.append(gemini_interaction(api_key, prompt, scene["duration"], resolution))
+                with db() as connection:
+                    connection.execute("UPDATE video_jobs SET status='running',interactions_json=?,updated_at=? WHERE id=? AND workspace_id=?", (json.dumps(interactions), datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+        except RuntimeError as error:
+            if not interactions:
+                with db() as connection:
+                    connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=?", (str(error)[:600], datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+                return self.send_json({"error": str(error)}, 502)
+            print("[reen] limited initial Gemini video concurrency:", repr(error))
+        with db() as connection:
+            connection.execute("UPDATE video_jobs SET status='running',updated_at=? WHERE id=? AND workspace_id=?", (datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+        return self.send_json({"id": job_id, "status": "running", "done": 0, "total": len(scenes), "estimate_usd": estimate, "resolution": resolution}, 202)
+
+    @staticmethod
+    def gemini_scene_prompt(title, narration, cast, index, total):
+        return ("Generate a cinematic live-action story scene for a YouTube documentary. Scene %d of %d. "
+                "Show real human characters physically acting out the narrated beat; natural movement, expressive faces, "
+                "period-appropriate clothing and setting when relevant, realistic documentary cinematography, restrained "
+                "camera movement, 16:9 landscape. Maintain recurring character identities and visual style across scenes. "
+                "No captions, titles, logos, UI, or readable text. Silent visual coverage because the final edit uses a separate voiceover.\n"
+                "Story: %s\nSelected cast roles: %s\nNarration beat: %s") % (index, total, title[:220], cast[:240], narration[:2200])
+
+    def advance_video_job(self, identity, job_id):
+        with db() as connection:
+            job = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job_id, identity["workspace_id"])).fetchone()
+            story = connection.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (job["story_id"], identity["workspace_id"])).fetchone() if job else None
+        if not job:
+            return self.send_json({"error": "Video job not found."}, 404)
+        if job["status"] in ("complete", "failed"):
+            return self.send_json(video_job_response(job))
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not api_key:
+            return self.send_json({"error": "GEMINI_API_KEY is not configured on the backend."}, 503)
+        scenes = json.loads(job["scenes_json"] or "[]")
+        clips = json.loads(job["clips_json"] or "[]")
+        interactions = json.loads(job["interactions_json"] or "[]")
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            if job["status"] == "assembling":
+                compose_video_job(job, identity["workspace_id"], story)
+                with db() as connection:
+                    connection.execute("UPDATE video_jobs SET status='complete',updated_at=? WHERE id=? AND workspace_id=?", (datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+                cleanup_video_clips(job)
+                with db() as connection:
+                    job = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job_id, identity["workspace_id"])).fetchone()
+                return self.send_json(video_job_response(job))
+            if len(clips) < len(scenes):
+                if len(interactions) <= len(clips):
+                    scene_index = len(interactions)
+                    with db() as connection:
+                        story = connection.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (job["story_id"], identity["workspace_id"])).fetchone()
+                    cast = json.loads(story["characters_json"] or "[]") if story else []
+                    prompt = self.gemini_scene_prompt(story["title"] if story else "Story", scenes[scene_index]["text"], ", ".join(cast) or "Narrator and story subject", scene_index + 1, len(scenes))
+                    interactions.append(gemini_interaction(api_key, prompt, scenes[scene_index]["duration"], job["resolution"]))
+                    with db() as connection:
+                        connection.execute("UPDATE video_jobs SET interactions_json=?,updated_at=? WHERE id=? AND workspace_id=?", (json.dumps(interactions), datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+                    return self.send_json(video_job_response(job))
+                result = gemini_interaction_result(api_key, interactions[len(clips)])
+                state = result.get("status", "in_progress")
+                if state in ("failed", "incomplete", "cancelled"):
+                    raise RuntimeError("Gemini could not complete scene %d. Start a new generation to retry." % (len(clips) + 1))
+                if state != "completed":
+                    return self.send_json(video_job_response(job))
+                clip_bytes = video_from_interaction(result)
+                if not clip_bytes or b"ftyp" not in clip_bytes[:32]:
+                    raise RuntimeError("Gemini finished the scene but returned no playable MP4 video.")
+                clip_path = media_upload(identity["workspace_id"], job["story_id"], "clip_%s_%02d" % (job_id, len(clips) + 1), clip_bytes, "video/mp4")
+                clips.append(clip_path)
+                job = dict(job)
+                job["clips_json"] = json.dumps(clips)
+                if len(clips) == len(scenes):
+                    with db() as connection:
+                        connection.execute("UPDATE video_jobs SET clips_json=?,status='assembling',updated_at=? WHERE id=? AND workspace_id=?", (json.dumps(clips), now, job_id, identity["workspace_id"]))
+                    current_job = dict(job)
+                    current_job.update(clips_json=json.dumps(clips), status="assembling")
+                    compose_video_job(current_job, identity["workspace_id"], story)
+                    with db() as connection:
+                        connection.execute("UPDATE video_jobs SET status='complete',updated_at=? WHERE id=? AND workspace_id=?", (datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+                    current_job["clips_json"] = json.dumps(clips)
+                    cleanup_video_clips(current_job)
+                else:
+                    with db() as connection:
+                        connection.execute("UPDATE video_jobs SET clips_json=?,interactions_json=?,updated_at=? WHERE id=? AND workspace_id=?", (json.dumps(clips), json.dumps(interactions), now, job_id, identity["workspace_id"]))
+                    if len(interactions) - len(clips) < 3 and len(interactions) < len(scenes):
+                        next_index = len(interactions)
+                        with db() as connection:
+                            story = connection.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (job["story_id"], identity["workspace_id"])).fetchone()
+                        cast = json.loads(story["characters_json"] or "[]") if story else []
+                        prompt = self.gemini_scene_prompt(story["title"] if story else "Story", scenes[next_index]["text"], ", ".join(cast) or "Narrator and story subject", next_index + 1, len(scenes))
+                        next_interaction = gemini_interaction(api_key, prompt, scenes[next_index]["duration"], job["resolution"])
+                        interactions.append(next_interaction)
+                        with db() as connection:
+                            connection.execute("UPDATE video_jobs SET interactions_json=?,updated_at=? WHERE id=? AND workspace_id=?", (json.dumps(interactions), datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+        except GeminiTemporaryError as error:
+            print("[reen] retryable Gemini video job issue:", repr(error))
+        except Exception as error:
+            print("[reen] video job failed:", repr(error))
+            with db() as connection:
+                connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=?", (str(error)[:600] or "Video generation failed.", datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+            cleanup_video_clips(job)
+        with db() as connection:
+            job = connection.execute("SELECT * FROM video_jobs WHERE id=? AND workspace_id=?", (job_id, identity["workspace_id"])).fetchone()
+        return self.send_json(video_job_response(job))
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/api/youtube/connect":
@@ -682,6 +988,11 @@ class Handler(SimpleHTTPRequestHandler):
             identity = self.session_user()
             if not identity: return self.send_json({"error": "Please sign in."}, 401)
             return self.discover(identity["workspace_id"])
+        job_match = re.fullmatch(r"/api/video/jobs/([0-9a-f-]{36})", path)
+        if job_match:
+            identity = self.session_user()
+            if not identity: return self.send_json({"error": "Please sign in."}, 401)
+            return self.advance_video_job(identity, job_match.group(1))
         media_match = re.fullmatch(r"/api/media/(\d+)/(voiceover|video)", path)
         if media_match:
             identity = self.session_user()
@@ -691,13 +1002,13 @@ class Handler(SimpleHTTPRequestHandler):
                 row = c.execute("SELECT voiceover_path,video_path FROM stories WHERE id=? AND workspace_id=?", (story_id,identity["workspace_id"])).fetchone()
             field = "voiceover_path" if kind == "voiceover" else "video_path"
             if not row or not row[field]: return self.send_error(404)
-            ext = "mp3" if kind == "voiceover" else "webm"
+            ext = "mp3" if kind == "voiceover" else ("mp4" if str(row[field]).lower().endswith(".mp4") else "webm")
             try:
                 raw = media_read(row[field])
             except (FileNotFoundError, urllib.error.HTTPError):
                 return self.send_error(404)
             self.send_response(200)
-            self.send_header("Content-Type", "audio/mpeg" if kind == "voiceover" else "video/webm")
+            self.send_header("Content-Type", "audio/mpeg" if kind == "voiceover" else ("video/mp4" if ext == "mp4" else "video/webm"))
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "private, no-store")
             self.send_header("Content-Disposition", "inline; filename=reen-story." + ext)
@@ -793,6 +1104,19 @@ class Handler(SimpleHTTPRequestHandler):
             identity = self.session_user()
             if not identity: return self.send_json({"error": "Please sign in."}, 401)
             workspace_id = identity["workspace_id"]
+            if path == "/api/video/estimate":
+                story_id = int(data.get("id", 0))
+                resolution = str(data.get("resolution", "360p"))
+                if resolution not in ("360p", "720p"):
+                    return self.send_json({"error": "Choose 360p or 720p video quality."}, 400)
+                with db() as connection:
+                    story = connection.execute("SELECT voiceover_path FROM stories WHERE id=? AND workspace_id=?", (story_id, workspace_id)).fetchone()
+                if not story: return self.send_json({"error": "Story not found in this workspace."}, 404)
+                if not story["voiceover_path"]: return self.send_json({"error": "Generate the ElevenLabs narration before estimating video cost."}, 400)
+                duration = audio_duration(media_read(story["voiceover_path"]))
+                count, seconds, estimate = video_cost(duration, resolution)
+                return self.send_json({"duration": duration, "clips": count, "generated_seconds": seconds, "resolution": resolution, "estimate_usd": estimate})
+            if path == "/api/video/start": return self.start_video_job(identity, data)
             if path == "/api/youtube/upload/start": return self.youtube_upload_start(identity, data)
             if path == "/api/niche-ideas":
                 profile = settings_dict(workspace_id)
@@ -818,6 +1142,8 @@ class Handler(SimpleHTTPRequestHandler):
                 story_id = int(data.get("id", 0))
                 with db() as c: row = c.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (story_id,workspace_id)).fetchone()
                 if not row: return self.send_json({"error": "Story not found in this workspace."}, 404)
+                with db() as c: active_job = c.execute("SELECT id FROM video_jobs WHERE story_id=? AND workspace_id=? AND status IN ('starting','running','assembling') LIMIT 1", (story_id,workspace_id)).fetchone()
+                if active_job: return self.send_json({"error": "Wait for the current AI video job to finish before replacing its narration."}, 409)
                 story = story_dict(row)
                 script = extract_narration(story.get("script", ""))
                 if not script: return self.send_json({"error": "This is still an outline. Add a complete spoken narration to the script before generating voiceover."}, 400)
@@ -874,6 +1200,9 @@ class Handler(SimpleHTTPRequestHandler):
                 if not existing: return self.send_json({"error": "Story not found."}, 404)
                 invalidate_voice = ("script" in fields and fields["script"] != existing["script"]) or ("title" in fields and fields["title"] != existing["title"]) or ("voice_style" in fields and fields["voice_style"] != existing["voice_style"])
                 invalidate_video = invalidate_voice or ("characters_json" in fields and fields["characters_json"] != existing["characters_json"])
+                if invalidate_video:
+                    with db() as c: active_job = c.execute("SELECT id FROM video_jobs WHERE story_id=? AND workspace_id=? AND status IN ('starting','running','assembling') LIMIT 1", (sid,workspace_id)).fetchone()
+                    if active_job: return self.send_json({"error": "Wait for the current AI video job to finish before changing its script, cast, or voice."}, 409)
                 if invalidate_voice:
                     fields["voiceover_path"] = ""
                 if invalidate_video:

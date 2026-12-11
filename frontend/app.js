@@ -1,6 +1,6 @@
 const $ = (s, root=document) => root.querySelector(s);
 const esc = (v='') => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const app = { page:'Overview', settings:{}, stories:[], items:[], dashboardItems:[], discoverPage:1, discoverPerPage:5, showAllNiches:false, current:null, me:null, youtube:null, onboardingComplete:false, ai:false, videoPreviews:{} };
+const app = { page:'Overview', settings:{}, stories:[], items:[], dashboardItems:[], discoverPage:1, discoverPerPage:5, showAllNiches:false, current:null, me:null, youtube:null, onboardingComplete:false, ai:false };
 const CAST_OPTIONS=['Narrator','Story subject','Historian','Local witness','Investigator','Local guide'];
 const overviewHTML = $('.content').innerHTML;
 const toast = msg => { const t=$('#toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),2800); };
@@ -141,32 +141,25 @@ function openStory(id){
   // Render studio first, then place the editor alongside the saved-story list.
   const layout=$('.studio-layout'); if(!layout)return;
   const sourceHtml=(s.sources||[]).map(x=>`<div class="source-card"><strong>${esc(x.title)}</strong><small>${esc(x.source||'Source')}</small><a href="${safeUrl(x.url)}" target="_blank" rel="noopener">Open source ↗</a></div>`).join('');
-  const hasVideo=s.has_video||Boolean(app.videoPreviews[id]),videoUrl=app.videoPreviews[id]||`/api/media/${id}/video`;
-  const videoExt=(app.videoBlobs?.[id]?.type||'video/webm').includes('mp4')?'mp4':'webm';
-  layout.innerHTML=`<div class="story-list">${app.stories.map(x=>`<button class="story-card ${x.id===id?'selected':''}" data-open="${x.id}"><span class="badge">${esc(x.status)}</span><strong>${esc(x.title)}</strong><small>${esc(x.format)}</small><span class="open-label">${x.id===id?'Currently open':'Open story →'}</span></button>`).join('')}<button class="smallbtn" id="addResearch">＋ Add a story from Discover</button></div><div class="panel editor"><div class="panel-head"><div><h2>Story workspace</h2><p>Niche: ${esc(app.settings.niche)} · Audience: ${esc(app.settings.audience)} · ${s.sources.length} research lead(s)</p></div><span class="badge">${esc(s.status)}</span></div><div class="editor-body"><label>WORKING TITLE<input id="editTitle" value="${esc(s.title)}"></label><div class="source-area"><div class="section-label">RESEARCH LEADS <span>${s.sources.length} attached</span></div>${sourceHtml||'<p class="muted">No sources attached. Find a story in Discover and attach its source before drafting.</p>'}</div><div class="section-label script-label">SCRIPT DRAFT <span>Editable · ${app.ai?'AI uses your niche and audience':'script provider needs setup'}</span></div><textarea id="scriptText" placeholder="Generate a script or paste a complete narration…">${esc(s.script)}</textarea><div class="editor-actions"><button class="secondary" id="saveScript">Save changes</button><button class="primary" id="makeDraft">✳ Generate story script</button></div><section class="video-build"><div class="section-label">VIDEO PREVIEW <span>Generate voiceover, then render scenes from the narration</span></div><p class="muted">Reen sends the saved narration to the configured voice service, then renders animated scene cards in this browser. Download the preview to keep it.</p><div class="video-actions"><button class="secondary" id="makeVoiceover">${s.has_voiceover?'↻ Regenerate voiceover':'♫ Generate voiceover'}</button><button class="primary" id="renderPreview" ${s.has_voiceover?'':'disabled'}>▶ Create video preview</button></div><div id="mediaStatus" class="muted">${s.has_voiceover?'Voiceover ready. Create a preview video.':'Save a complete narration script, then generate voiceover.'}</div>${s.has_voiceover?`<audio id="voicePreview" controls preload="metadata" src="/api/media/${id}/voiceover"></audio>`:''}${hasVideo?`<video id="videoPreview" controls playsinline preload="metadata" src="${esc(videoUrl)}"></video><div class="video-actions"><a class="smallbtn download-link" href="${esc(videoUrl)}" download="Reen-${esc(s.title.replace(/[^A-Za-z0-9]+/g,'-'))}.${videoExt}">⬇ Download video</a><select id="youtubePrivacy" aria-label="YouTube video visibility"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select><button class="primary" id="publishYoutube" ${app.youtube?.connected?'':'disabled'} title="${app.youtube?.connected?'Upload this video to your connected channel':'Connect YouTube in Settings to publish'}">↑ Publish to YouTube</button></div><p class="muted">${app.youtube?.connected?'Choose visibility, then publish to '+esc(app.youtube.channel.channel_title)+'.':'Connect a YouTube channel in Settings to enable publishing.'}</p>`:''}<canvas id="renderCanvas" width="1280" height="720" aria-label="Video preview render canvas"></canvas></section><div class="schedule-inline"><label>PLAN PUBLISH DATE<input type="datetime-local" id="publishDate" value="${esc(toLocalInput(s.publish_at))}"></label><button class="smallbtn" id="scheduleStory">Save to calendar</button></div></div></div>`;
+  const hasVideo=s.has_video,videoUrl=`/api/media/${id}/video`;
+  const videoExt=(s.video_type||'video/mp4').includes('mp4')?'mp4':'webm';
+  layout.innerHTML=`<div class="story-list">${app.stories.map(x=>`<button class="story-card ${x.id===id?'selected':''}" data-open="${x.id}"><span class="badge">${esc(x.status)}</span><strong>${esc(x.title)}</strong><small>${esc(x.format)}</small><span class="open-label">${x.id===id?'Currently open':'Open story →'}</span></button>`).join('')}<button class="smallbtn" id="addResearch">＋ Add a story from Discover</button></div><div class="panel editor"><div class="panel-head"><div><h2>Story workspace</h2><p>Niche: ${esc(app.settings.niche)} · Audience: ${esc(app.settings.audience)} · ${s.sources.length} research lead(s)</p></div><span class="badge">${esc(s.status)}</span></div><div class="editor-body"><label>WORKING TITLE<input id="editTitle" value="${esc(s.title)}"></label><div class="source-area"><div class="section-label">RESEARCH LEADS <span>${s.sources.length} attached</span></div>${sourceHtml||'<p class="muted">No sources attached. Find a story in Discover and attach its source before drafting.</p>'}</div><div class="section-label script-label">SCRIPT DRAFT <span>Editable · ${app.ai?'AI uses your niche and audience':'script provider needs setup'}</span></div><textarea id="scriptText" placeholder="Generate a script or paste a complete narration…">${esc(s.script)}</textarea><div class="editor-actions"><button class="secondary" id="saveScript">Save changes</button><button class="primary" id="makeDraft">✳ Generate story script</button></div><section class="video-build"><div class="section-label">AI VIDEO PREVIEW <span>Gemini scenes + ElevenLabs narration</span></div><p class="muted">Reen creates live-action scenes from the story, joins them into an MP4, and adds your saved narration. Review the complete video before downloading or publishing.</p><label class="voice-label">AI VIDEO QUALITY<select id="videoQuality"><option value="360p">360p · lower cost</option><option value="720p">720p · HD</option></select></label><div class="video-actions"><button class="primary" id="generateVideo">▶ Generate AI video</button></div><div id="mediaStatus" class="muted">${s.has_voiceover?'Voiceover ready. Generate AI scenes to build the video.':'Save a complete narration script, then generate the voiceover.'}</div>${s.has_voiceover?`<audio id="voicePreview" controls preload="metadata" src="/api/media/${id}/voiceover"></audio>`:''}${hasVideo?`<video id="videoPreview" controls playsinline preload="metadata" src="${esc(videoUrl)}"></video><div class="video-actions"><a class="smallbtn download-link" href="${esc(videoUrl)}" download="Reen-${esc(s.title.replace(/[^A-Za-z0-9]+/g,'-'))}.${videoExt}">⬇ Download ${videoExt.toUpperCase()}</a><select id="youtubePrivacy" aria-label="YouTube video visibility"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select><button class="primary" id="publishYoutube" ${app.youtube?.connected?'':'disabled'} title="${app.youtube?.connected?'Upload this video to your connected channel':'Connect YouTube in Settings to publish'}">↑ Publish to YouTube</button></div><p class="muted">${app.youtube?.connected?'Choose visibility, then publish to '+esc(app.youtube.channel.channel_title)+'.':'Connect a YouTube channel in Settings to enable publishing.'}</p>`:''}</section><div class="schedule-inline"><label>PLAN PUBLISH DATE<input type="datetime-local" id="publishDate" value="${esc(toLocalInput(s.publish_at))}"></label><button class="smallbtn" id="scheduleStory">Save to calendar</button></div></div></div>`;
   const production=document.createElement('section');production.className='production-options';production.innerHTML=`<div class="section-label">CAST & VOICE STYLE <span>Used in narration and video scenes</span></div><div class="cast-options">${CAST_OPTIONS.map(c=>`<label><input type="checkbox" value="${esc(c)}" ${s.characters.includes(c)?'checked':''}><span>${esc(c)}</span></label>`).join('')}</div><label class="voice-label">VOICEOVER TYPE<select id="voiceStyle"><option value="documentary" ${s.voice_style==='documentary'?'selected':''}>Documentary · clear and steady</option><option value="warm" ${s.voice_style==='warm'?'selected':''}>Warm · conversational</option><option value="dramatic" ${s.voice_style==='dramatic'?'selected':''}>Dramatic · expressive</option></select></label><button class="smallbtn" id="saveProduction">Save cast & voice style</button>`;
   $('.video-build').before(production);
-  $('#makeVoiceover').remove();const generateButton=$('#renderPreview');generateButton.id='generateVideo';generateButton.disabled=false;generateButton.textContent='▶ Generate video';
   layout.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>openStory(+b.dataset.open));
   $('#addResearch').onclick=()=>setPage('Discover'); $('#saveScript').onclick=saveScript; $('#makeDraft').onclick=makeDraft; $('#scheduleStory').onclick=scheduleCurrent;
   $('#generateVideo').onclick=generateFullVideo;
   if($('#publishYoutube'))$('#publishYoutube').onclick=publishYoutubeVideo;
   $('#saveProduction').onclick=()=>saveProductionChoices(true);
+  const pendingJob=localStorage.getItem(videoJobKey(id));
+  if(pendingJob&&!hasVideo){$('#generateVideo').disabled=true;$('#mediaStatus').textContent='Resuming AI scene generation…';resumeVideoJob(id,pendingJob)}
 }
 function toLocalInput(v){if(!v)return '';const d=new Date(v);return isNaN(d)?'':new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16)}
-function keepVideoPreview(id,blob){const old=app.videoPreviews[id];if(old)URL.revokeObjectURL(old);app.videoBlobs=app.videoBlobs||{};app.videoBlobs[id]=blob;app.videoPreviews[id]=URL.createObjectURL(blob)}
-function supportedVideoMime(){return ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm','video/mp4;codecs="avc1.42E01E,mp4a.40.2"','video/mp4'].find(type=>MediaRecorder.isTypeSupported(type))}
 async function saveScript(notify=true){try{const s=await api('/api/stories/'+app.current.id,{method:'POST',body:JSON.stringify({title:$('#editTitle').value,script:$('#scriptText').value})});Object.assign(app.current,s.story);app.stories=app.stories.map(x=>x.id===s.story.id?s.story:x);if(notify)toast('Story saved');return true}catch(e){toast(e.message);return false}}
 async function makeDraft(){try{if(!await saveScript(false))return;const b=$('#makeDraft');b.disabled=true;b.textContent='Writing…';const d=await api('/api/draft',{method:'POST',body:JSON.stringify({story:app.current})});$('#scriptText').value=d.script;app.current.script=d.script;app.current.status='In review';app.ai=d.ai_enabled;await refreshState(false);openStory(app.current.id);toast('Script generated. Review it and verify its sources.')}catch(e){toast(e.message);if($('#makeDraft')){$('#makeDraft').disabled=false;$('#makeDraft').textContent='✳ Generate story script'}}}
 async function saveProductionChoices(notify=true){
   const id=app.current.id,characters=[...document.querySelectorAll('.cast-options input:checked')].map(x=>x.value),voice_style=$('#voiceStyle').value;
   try{const d=await api('/api/stories/'+id,{method:'POST',body:JSON.stringify({characters,voice_style})});Object.assign(app.current,d.story);app.stories=app.stories.map(x=>x.id===id?d.story:x);if(notify){await refreshState(false);openStory(id);toast('Cast and voice style saved')}return true}catch(e){toast(e.message);return false}
-}
-async function generateVoiceover(){
-  if(!await saveProductionChoices(false)||!await saveScript(false))return;
-  const b=$('#makeVoiceover'),id=app.current.id;b.disabled=true;b.textContent='Generating narration…';$('#mediaStatus').textContent='Sending the saved narration to the voice service. This may take a minute.';
-  try{await api('/api/voiceover',{method:'POST',body:JSON.stringify({id})});await refreshState(false);openStory(id);toast('AI voiceover is ready to preview')}
-  catch(e){$('#mediaStatus').textContent=e.message;b.disabled=false;b.textContent=app.current.has_voiceover?'↻ Regenerate voiceover':'♫ Generate voiceover'}
 }
 function videoNarration(text){
   const m=text.match(/VIDEO SCRIPT\s*[—-]\s*NARRATION ONLY\s*\n([\s\S]*?)\nEND NARRATION/i);
@@ -174,97 +167,70 @@ function videoNarration(text){
   if(text.trim().toUpperCase().startsWith('WORKING TITLE'))return '';
   return text.trim();
 }
-function storyScenes(text,title){
-  const spoken=videoNarration(text);if(!spoken)return [];
-  const sentences=spoken.replace(/\n+/g,' ').split(/(?<=[.!?])\s+/).map(x=>x.trim()).filter(Boolean),chunks=[];let part='';
-  for(const sentence of sentences){if(part&&part.length+sentence.length>200){chunks.push(part);part=''}part+=(part?' ':'')+sentence}
-  if(part)chunks.push(part);
-  return [{heading:title,body:app.settings.niche||'An original story'},...chunks.map((body,i)=>({heading:`Chapter ${String(i+1).padStart(2,'0')}`,body}))].slice(0,36);
-}
-function drawStoryScene(ctx,canvas,scenes,index,progress,title){
-  const w=canvas.width,h=canvas.height,colors=[['#142923','#275742'],['#202b36','#526477'],['#33291e','#765337'],['#202636','#424d72']][index%4];
-  const g=ctx.createLinearGradient(0,0,w,h);g.addColorStop(0,colors[0]);g.addColorStop(1,colors[1]);ctx.fillStyle=g;ctx.fillRect(0,0,w,h);
-  ctx.globalAlpha=.14;ctx.fillStyle='#d8f078';ctx.beginPath();ctx.arc(w*(.76+.025*Math.sin(progress*7)),h*.32,190+24*Math.sin(progress*5),0,Math.PI*2);ctx.fill();ctx.globalAlpha=1;
-  ctx.fillStyle='#d8f078';ctx.fillRect(88,86,7,54);ctx.font='700 19px system-ui';ctx.fillText('REEN  /  ORIGINAL STORY',112,105);
-  ctx.fillStyle='#ffffff';ctx.font='700 31px system-ui';ctx.fillText(title.slice(0,64),88,193);
-  const scene=scenes[index]||scenes[0];ctx.fillStyle='#d8f078';ctx.font='600 17px system-ui';ctx.fillText(scene.heading.toUpperCase().slice(0,70),88,286);
-  ctx.fillStyle='#f4f5ef';ctx.font='500 34px system-ui';
-  const words=scene.body.split(/\s+/),lines=[];let line='';
-  for(const word of words){const next=line?line+' '+word:word;if(ctx.measureText(next).width>1040&&line){lines.push(line);line=word}else line=next}if(line)lines.push(line);
-  lines.slice(0,5).forEach((l,i)=>ctx.fillText(l,88,362+i*48));
-  const cast=app.current?.characters||[];ctx.font='600 14px system-ui';let castX=88;
-  cast.slice(0,5).forEach((name,i)=>{const label=name.slice(0,22),width=ctx.measureText(label).width+28;ctx.fillStyle=['#d8f078','#f0bd79','#9ec8d0','#d0b0d8','#c6d5a4'][i%5];ctx.fillRect(castX,h-126,width,29);ctx.fillStyle='#18271f';ctx.fillText(label,castX+14,h-106);castX+=width+9});
-  ctx.fillStyle='#ffffff38';ctx.fillRect(88,h-73,w-176,3);ctx.fillStyle='#d8f078';ctx.fillRect(88,h-73,(w-176)*Math.max(0,Math.min(1,progress)),3);
-  ctx.fillStyle='#ffffffa8';ctx.font='500 14px system-ui';ctx.fillText('AI-GENERATED VOICEOVER',88,h-42);ctx.textAlign='right';ctx.fillText(`${index+1} / ${scenes.length}`,w-88,h-42);ctx.textAlign='left';
-}
-async function renderVideoPreview(){
-  const id=app.current.id,script=$('#scriptText').value;
-  if(script!==app.current.script||$('#editTitle').value!==app.current.title){toast('Save title or script changes and regenerate the voiceover before rendering.');return}
-  if(!app.current.has_voiceover){toast('Generate a voiceover first.');return}
-  if(!window.MediaRecorder||!HTMLCanvasElement.prototype.captureStream){toast('This browser cannot render video previews. Try the latest Chrome or Edge.');return}
-  const scenes=storyScenes(script,app.current.title);if(!scenes.length){toast('Add a complete narration script before rendering.');return}
-  const canvas=$('#renderCanvas'),ctx=canvas.getContext('2d'),status=$('#mediaStatus'),button=$('#renderPreview');
-  button.disabled=true;$('#makeVoiceover').disabled=true;status.textContent='Preparing animated scenes and narration…';
-  let audioCtx,recorder,stream,raf,audio;
+const videoJobPolls = new Set();
+const videoJobKey = id => `reen-video-job-${id}`;
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function resumeVideoJob(storyId, jobId){
+  if(videoJobPolls.has(jobId))return;
+  videoJobPolls.add(jobId);
+  const status=$('#mediaStatus');
   try{
-    audio=$('#voicePreview');
-    await new Promise((resolve,reject)=>{if(audio.readyState>=1&&Number.isFinite(audio.duration))resolve();else{audio.onloadedmetadata=resolve;audio.onerror=()=>reject(Error('Could not load the saved voiceover.'))}});
-    if(!Number.isFinite(audio.duration)||audio.duration<=0)throw Error('Voiceover duration is unavailable.');
-    const canvasStream=canvas.captureStream(12);audioCtx=new AudioContext();
-    const source=audioCtx.createMediaElementSource(audio),audioOut=audioCtx.createMediaStreamDestination();source.connect(audioOut);
-    stream=new MediaStream([...canvasStream.getVideoTracks(),...audioOut.stream.getAudioTracks()]);
-    const mime=supportedVideoMime();if(!mime)throw Error('This browser does not report a supported video recording format. Update your browser or try Chrome.');
-    const chunks=[];recorder=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:950000,audioBitsPerSecond:96000});
-    const duration=audio.duration;
-    let lastFrameAt=0,lastProgressAt=0;const paint=(now=performance.now())=>{if(now-lastFrameAt>=80){lastFrameAt=now;const p=Math.min(1,audio.currentTime/duration),i=Math.min(scenes.length-1,Math.floor(p*scenes.length));drawStoryScene(ctx,canvas,scenes,i,p,app.current.title);if(now-lastProgressAt>=1000){lastProgressAt=now;status.textContent=`Rendering video… ${Math.floor(p*100)}%`;}}if(recorder&&recorder.state==='recording')raf=requestAnimationFrame(paint)};
-    await audioCtx.resume();audio.currentTime=0;
-    const finished=new Promise((resolve,reject)=>{recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};recorder.onerror=()=>reject(Error('Video rendering failed in the browser.'));recorder.onstop=()=>resolve(new Blob(chunks,{type:recorder.mimeType||mime}));audio.onended=()=>{if(recorder.state==='recording')recorder.stop()}});
-    recorder.start(1000);paint();status.textContent='Recording the video preview… keep this tab open.';await audio.play();
-    const blob=await finished;
-    if(!blob.size)throw Error('The browser produced an empty video.');
-    status.textContent='Preparing the finished preview…';keepVideoPreview(id,blob);
-    await refreshState(false);openStory(id);toast('Video preview is ready. Watch it before publishing.');
-  }catch(e){status.textContent=e.message;toast(e.message)}
-  finally{if(raf)cancelAnimationFrame(raf);if(recorder&&recorder.state==='recording')recorder.stop();if(stream)stream.getTracks().forEach(t=>t.stop());if(audioCtx){audioCtx.close();if(audio&&audio.isConnected){const replacement=audio.cloneNode(true);audio.replaceWith(replacement)}}if($('#renderPreview'))$('#renderPreview').disabled=false;if($('#makeVoiceover'))$('#makeVoiceover').disabled=false}
+    while(true){
+      await pause(10000);
+      const job=await api(`/api/video/jobs/${encodeURIComponent(jobId)}`);
+      if(app.current?.id===storyId&&$('#mediaStatus')){
+        if(job.status==='assembling')$('#mediaStatus').textContent='All scenes are ready. Combining them with your narration into an MP4…';
+        else if(job.status==='complete')$('#mediaStatus').textContent='AI video is ready. Watch it before downloading or publishing.';
+        else $('#mediaStatus').textContent=`Generating AI scenes… ${job.done} of ${job.total} complete (${job.resolution}, estimate $${Number(job.estimate_usd).toFixed(2)}).`;
+      }
+      if(job.status==='failed'){localStorage.removeItem(videoJobKey(storyId));throw Error(job.error||'AI video generation failed.')}
+      if(job.status==='complete'){
+        localStorage.removeItem(videoJobKey(storyId));
+        await refreshState(false);
+        if(app.current?.id===storyId){openStory(storyId);toast('AI video is ready. Preview, download, or publish it.');}
+        break;
+      }
+    }
+  }catch(error){
+    if(app.current?.id===storyId&&$('#mediaStatus'))$('#mediaStatus').textContent=error.message;
+    toast(error.message);
+    if(localStorage.getItem(videoJobKey(storyId))&&error.status!==401&&error.status!==404)setTimeout(()=>resumeVideoJob(storyId,jobId),15000);
+    else localStorage.removeItem(videoJobKey(storyId));
+  }finally{videoJobPolls.delete(jobId)}
 }
 async function generateFullVideo(){
-  const id=app.current.id,button=$('#generateVideo'),status=$('#mediaStatus');let audioCtx,recorder,stream,raf,source;
-  if(!window.MediaRecorder||!HTMLCanvasElement.prototype.captureStream){toast('Video rendering needs a recent Chrome or Edge browser.');return}
-  // Unlock audio during the click gesture so narration can play while the browser records.
-  try{audioCtx=new AudioContext();const resume=audioCtx.resume();button.disabled=true;$('#saveProduction').disabled=true;status.textContent='Preparing your story, cast, and voice…';await resume;
+  const id=app.current.id,button=$('#generateVideo'),quality=$('#videoQuality')?.value||'360p';let status=$('#mediaStatus');
+  button.disabled=true;$('#saveProduction').disabled=true;
+  try{
+    status.textContent='Saving the story, cast, and voice settings…';
     if(!await saveProductionChoices(false)||!await saveScript(false))return;
-    if(!videoNarration($('#scriptText').value)){throw Error('Generate a complete story script before creating the video.')}
-    if(!app.current.has_voiceover){status.textContent='Generating the selected AI voiceover…';await api('/api/voiceover',{method:'POST',body:JSON.stringify({id,voice_style:$('#voiceStyle').value})});}
-    const audioResponse=await fetch(`/api/media/${id}/voiceover`);if(!audioResponse.ok)throw Error('Could not load the generated voiceover.');
-    const audioBuffer=await audioCtx.decodeAudioData(await audioResponse.arrayBuffer());
-    const scenes=storyScenes($('#scriptText').value,$('#editTitle').value);if(!scenes.length)throw Error('The narration script is empty.');
-    const canvas=$('#renderCanvas'),ctx=canvas.getContext('2d'),canvasStream=canvas.captureStream(12),audioOut=audioCtx.createMediaStreamDestination();
-    source=audioCtx.createBufferSource();source.buffer=audioBuffer;source.connect(audioOut);
-    stream=new MediaStream([...canvasStream.getVideoTracks(),...audioOut.stream.getAudioTracks()]);
-    const mime=supportedVideoMime();if(!mime)throw Error('This browser does not report a supported video recording format. Update your browser or try Chrome.');
-    const chunks=[];recorder=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:950000,audioBitsPerSecond:96000});
-    const startAt=audioCtx.currentTime,duration=audioBuffer.duration;
-    let lastFrameAt=0,lastProgressAt=0;const paint=(now=performance.now())=>{if(now-lastFrameAt>=80){lastFrameAt=now;const elapsed=Math.min(duration,Math.max(0,audioCtx.currentTime-startAt)),p=elapsed/duration,i=Math.min(scenes.length-1,Math.floor(p*scenes.length));drawStoryScene(ctx,canvas,scenes,i,p,$('#editTitle').value);if(now-lastProgressAt>=1000){lastProgressAt=now;status.textContent=`Rendering video… ${Math.floor(p*100)}%`;}}if(recorder&&recorder.state==='recording')raf=requestAnimationFrame(paint)};
-    const finished=new Promise((resolve,reject)=>{recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};recorder.onerror=()=>reject(Error('Video rendering failed in the browser.'));recorder.onstop=()=>resolve(new Blob(chunks,{type:recorder.mimeType||mime}));source.onended=()=>{if(recorder.state==='recording')recorder.stop()}});
-    recorder.start(1000);paint();status.textContent='Rendering video… 0%';source.start();
-    const blob=await finished;if(!blob.size)throw Error('The browser produced an empty video.');
-    status.textContent='Preparing your preview…';keepVideoPreview(id,blob);
-    await refreshState(false);openStory(id);toast('Preview ready. Watch it, download it, or connect YouTube to publish.');
-  }catch(e){
-    toast(e.message);if($('#mediaStatus'))$('#mediaStatus').textContent=e.message;
-    if(app.current&&id){try{await refreshState(false);openStory(id);$('#mediaStatus').textContent=e.message}catch(_){}}
-  }finally{
-    if(raf)cancelAnimationFrame(raf);if(recorder&&recorder.state==='recording')recorder.stop();if(source)try{source.stop()}catch(_){}if(stream)stream.getTracks().forEach(t=>t.stop());if(audioCtx)audioCtx.close();
-    if($('#generateVideo'))$('#generateVideo').disabled=false;if($('#saveProduction'))$('#saveProduction').disabled=false;
-  }
+    if(!videoNarration($('#scriptText').value))throw Error('Write a complete spoken story script before generating video.');
+    if(!app.current.has_voiceover){
+      status.textContent='Generating the ElevenLabs narration…';
+      await api('/api/voiceover',{method:'POST',body:JSON.stringify({id,voice_style:$('#voiceStyle').value})});
+      await refreshState(false);openStory(id);
+      status=$('#mediaStatus');if($('#generateVideo'))$('#generateVideo').disabled=true;
+    }
+    status.textContent='Calculating the Gemini scene count and cost…';
+    const estimate=await api('/api/video/estimate',{method:'POST',body:JSON.stringify({id,resolution:quality})});
+    const cost=`$${Number(estimate.estimate_usd).toFixed(2)} USD`;
+    const minutes=Math.floor(estimate.duration/60),seconds=Math.round(estimate.duration%60);
+    const confirmed=window.confirm(`Generate ${estimate.clips} AI video scenes at ${quality} for about ${cost}? This covers ${minutes}m ${seconds}s of narration. Gemini charges your API account; retries may add cost.`);
+    if(!confirmed){status.textContent='Generation cancelled. No Gemini video clips were requested.';return}
+    status.textContent='Starting the first Gemini scene…';
+    const job=await api('/api/video/start',{method:'POST',body:JSON.stringify({id,resolution:quality})});
+    localStorage.setItem(videoJobKey(id),job.id);
+    status.textContent=`Generating AI scenes… 0 of ${job.total} complete (estimate ${cost}). You can leave this tab open while Reen works.`;
+    resumeVideoJob(id,job.id);
+  }catch(error){status.textContent=error.message;toast(error.message)}
+  finally{const running=Boolean(localStorage.getItem(videoJobKey(id)));if($('#generateVideo'))$('#generateVideo').disabled=running;if($('#generateVideo')&&running)$('#generateVideo').textContent='Generating…';if($('#saveProduction'))$('#saveProduction').disabled=running}
 }
 async function publishYoutubeVideo(){
   const id=app.current.id,button=$('#publishYoutube'),status=$('#mediaStatus');
   if(!app.youtube?.connected){toast('Connect a YouTube channel in Settings first.');return}
   button.disabled=true;status.textContent='Preparing your video for YouTube…';
   try{
-    let blob=app.videoBlobs?.[id];
-    if(!blob){const response=await fetch(`/api/media/${id}/video`);if(!response.ok)throw Error('This video is only available in the current browser session. Generate it again before publishing.');blob=await response.blob()}
+    const response=await fetch(`/api/media/${id}/video`);if(!response.ok)throw Error('Could not load the saved video. Please try again.');const blob=await response.blob();
     if(!blob.size)throw Error('The video file is empty. Generate the video again.');
     const mime=blob.type.includes('mp4')?'video/mp4':'video/webm';
     const title=$('#editTitle').value.trim()||app.current.title;
@@ -291,7 +257,7 @@ async function saveSettings(e){e.preventDefault();const body=Object.fromEntries(
 function renderAnalytics(){basePage('Channel insights','Analytics','Connect a channel to prepare Reen for YouTube publishing.');$('#pageBody').innerHTML=`<div class="panel empty">${app.youtube?.connected?'Connected channel: '+esc(app.youtube.channel.channel_title)+'. Channel analytics are not implemented yet.':'Connect a YouTube channel in Settings to authorize Reen.'}</div>`;}
 function openModal(title='Start a new story',desc='Add a topic to save it to your local story workspace.'){ $('#modalTitle').textContent=title;$('#modalDesc').textContent=desc;$('#modal').classList.add('open');setTimeout(()=>$('#topic').focus(),50)}
 async function createStory(){const title=$('#topic').value.trim();if(!title){$('#topic').focus();toast('Add a story idea to continue');return}try{const d=await api('/api/stories',{method:'POST',body:JSON.stringify({title,format:$('#format').value})});app.stories.unshift(d.story);$('#modal').classList.remove('open');$('#topic').value='';toast('Story saved to your workspace');openStory(d.story.id)}catch(e){toast(e.message)}}
-async function refreshState(goOverview=true){const d=await api('/api/state');app.settings=d.settings;app.stories=d.stories.map(s=>({...s,has_video:s.has_video||Boolean(app.videoPreviews[s.id])}));app.ai=d.ai_enabled;app.me=d.me;app.youtube=await api('/api/youtube/status').catch(()=>({connected:false,channel:null}));app.onboardingComplete=true;showAuthenticated(d.me);if(app.page==='Onboarding')app.page='Overview';if(goOverview)setPage(app.page)}
+async function refreshState(goOverview=true){const d=await api('/api/state');app.settings=d.settings;app.stories=d.stories;app.ai=d.ai_enabled;app.me=d.me;app.youtube=await api('/api/youtube/status').catch(()=>({connected:false,channel:null}));app.onboardingComplete=true;showAuthenticated(d.me);if(app.page==='Onboarding')app.page='Overview';if(goOverview)setPage(app.page)}
 document.querySelectorAll('.bottom-nav [data-page]').forEach(b=>b.onclick=()=>setPage(b.dataset.page));
 document.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>setPage(b.dataset.goto));
 $('#newStory').onclick=()=>openModal();$('#create').onclick=createStory;$('#close').onclick=$('#cancel').onclick=()=>$('#modal').classList.remove('open');$('#modal').onclick=e=>{if(e.target.id==='modal')$('#modal').classList.remove('open')};
@@ -305,7 +271,7 @@ $('#logout').onclick=$('#logoutTop').onclick=$('#menuSignout').onclick=signOut;
 // Add styles for the research, settings and writing workspaces.
 const styles=document.createElement('style');styles.textContent=`.results{padding:0 20px}.result{display:grid;grid-template-columns:30px minmax(0,1fr) auto;gap:13px;align-items:start;padding:17px 0;border-bottom:1px solid #eff2ef}.result:last-child{border:0}.result-num{font:600 11px Manrope;color:#a0aaa3;padding-top:3px}.result h3{font:600 13px Manrope;margin:0 0 6px}.result p{font-size:11px;color:#758078;line-height:1.55;margin:0 0 7px}.result a,.source-card a{font-size:10px;color:#286d52;font-weight:600}.empty{padding:30px 20px;text-align:center;color:#7e8983;font-size:12px;line-height:1.6}.error{color:#a35641}.studio-layout{display:grid;grid-template-columns:minmax(190px,.65fr) minmax(0,1.8fr);gap:15px;align-items:start}.story-list{display:grid;gap:8px}.story-card{background:#fff;border:1px solid #e9edea;border-radius:10px;padding:13px;text-align:left;display:grid;gap:8px;box-shadow:var(--shadow)}.story-card.selected{border-color:#78a088;box-shadow:0 0 0 2px #e4eee6}.story-card strong{font:600 12px Manrope;line-height:1.5}.story-card small{font-size:10px;color:#87928b}.open-label{font-size:10px;color:#286d52;font-weight:600}.editor-body{padding:17px 19px}.editor-body label,.settings-form label{display:grid;gap:7px;font-size:9px;font-weight:700;letter-spacing:.5px;color:#728078}.editor-body input,.settings-form input{border:1px solid #e2e8e3;border-radius:7px;padding:10px;font:500 12px 'DM Sans';color:#25332b}.section-label{font-size:9px;letter-spacing:.6px;color:#748078;font-weight:700;display:flex;justify-content:space-between;margin:19px 0 9px}.section-label span{font-weight:500}.source-area{display:grid;gap:7px}.source-card{border:1px solid #edf0ed;background:#fafbfa;border-radius:8px;padding:10px;display:grid;gap:5px}.source-card strong{font-size:10px}.source-card small,.muted{font-size:10px;color:#89948c}.script-label{margin-top:20px}.editor-body textarea{width:100%;min-height:300px;border:1px solid #e2e8e3;border-radius:8px;padding:12px;resize:vertical;font:12px/1.7 'DM Sans';color:#26342d}.editor-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}.editor-actions button:disabled{opacity:.55}.schedule-inline{display:flex;align-items:end;justify-content:space-between;gap:10px;border-top:1px solid #edf0ed;margin-top:18px;padding-top:14px}.schedule-inline label{flex:1}.settings-panel{max-width:680px}.settings-form{padding:20px;display:grid;grid-template-columns:1fr 1fr;gap:17px}.settings-form label:first-child,.settings-form label:last-of-type{grid-column:1/-1}.settings-form button{justify-self:start}.notice{max-width:680px;background:#f0f4ec;color:#65735f;border-radius:9px;padding:13px 15px;margin-top:14px;font-size:10px;line-height:1.6}.result .smallbtn{margin:0}.page-title{font-family:Manrope}.content[data-dashboard="true"]{}@media(max-width:760px){.studio-layout{grid-template-columns:1fr}.story-list{grid-template-columns:repeat(2,minmax(0,1fr))}.result{grid-template-columns:24px minmax(0,1fr)}.result>.smallbtn{grid-column:2;justify-self:start}.settings-form{grid-template-columns:1fr}.settings-form label:first-child,.settings-form label:last-of-type{grid-column:auto}.schedule-inline{align-items:stretch;flex-direction:column}}`;
 document.head.appendChild(styles);
-const videoStyles=document.createElement('style');videoStyles.textContent='.video-build{margin-top:22px;padding:15px;border:1px solid #e7ece8;background:#fafbf9;border-radius:10px}.video-build .section-label{margin:0 0 7px}.video-build .muted{line-height:1.6}.video-actions{display:flex;gap:9px;margin:13px 0}.video-build audio,.video-build video{display:block;width:100%;margin-top:12px;border-radius:8px}.video-build video{background:#12231c;max-height:65vh}.video-build #mediaStatus{min-height:16px}.video-build #renderCanvas{display:none}.video-actions button:disabled,.niche-picker button:disabled{opacity:.5;cursor:not-allowed}.niche-grid{padding:0 18px 18px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.niche-option{border:1px solid #e7ede8;background:#fff;border-radius:9px;padding:12px;text-align:left;display:grid;gap:6px}.niche-option:hover,.niche-option.chosen{border-color:#70a081;background:#f5f8f2}.niche-option strong{font:700 12px Manrope}.niche-option span{font-size:10px;line-height:1.45;color:#78847c}.niche-option small{font-size:9px;color:#286d52;font-weight:700}.cast-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:10px 0 14px}.cast-options label{display:flex;align-items:center;gap:7px;background:#fff;border:1px solid #e7ece8;padding:9px;border-radius:8px;font-size:10px;color:#57665d}.cast-options input{accent-color:#286d52}.voice-label{display:grid;gap:6px;font-size:9px;font-weight:700;color:#728078;margin:10px 0}.voice-label select{border:1px solid #e2e8e3;border-radius:7px;padding:10px;background:#fff}.download-link{display:inline-flex;align-items:center;text-decoration:none;background:#fff;border:1px solid #dbe5d4;color:#286d52;padding:8px 10px;border-radius:7px;font-size:10px;font-weight:600}@media(max-width:760px){.video-actions{flex-direction:column}.video-actions button{width:100%}.niche-grid{grid-template-columns:1fr}.cast-options{grid-template-columns:repeat(2,minmax(0,1fr))}}';document.head.appendChild(videoStyles);
+const videoStyles=document.createElement('style');videoStyles.textContent='.video-build{margin-top:22px;padding:15px;border:1px solid #e7ece8;background:#fafbf9;border-radius:10px}.video-build .section-label{margin:0 0 7px}.video-build .muted{line-height:1.6}.video-actions{display:flex;gap:9px;margin:13px 0}.video-build audio,.video-build video{display:block;width:100%;margin-top:12px;border-radius:8px}.video-build video{background:#12231c;max-height:65vh}.video-build #mediaStatus{min-height:16px}.video-actions button:disabled,.niche-picker button:disabled{opacity:.5;cursor:not-allowed}.niche-grid{padding:0 18px 18px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.niche-option{border:1px solid #e7ede8;background:#fff;border-radius:9px;padding:12px;text-align:left;display:grid;gap:6px}.niche-option:hover,.niche-option.chosen{border-color:#70a081;background:#f5f8f2}.niche-option strong{font:700 12px Manrope}.niche-option span{font-size:10px;line-height:1.45;color:#78847c}.niche-option small{font-size:9px;color:#286d52;font-weight:700}.cast-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:10px 0 14px}.cast-options label{display:flex;align-items:center;gap:7px;background:#fff;border:1px solid #e7ece8;padding:9px;border-radius:8px;font-size:10px;color:#57665d}.cast-options input{accent-color:#286d52}.voice-label{display:grid;gap:6px;font-size:9px;font-weight:700;color:#728078;margin:10px 0}.voice-label select{border:1px solid #e2e8e3;border-radius:7px;padding:10px;background:#fff}.download-link{display:inline-flex;align-items:center;text-decoration:none;background:#fff;border:1px solid #dbe5d4;color:#286d52;padding:8px 10px;border-radius:7px;font-size:10px;font-weight:600}@media(max-width:760px){.video-actions{flex-direction:column}.video-actions button{width:100%}.niche-grid{grid-template-columns:1fr}.cast-options{grid-template-columns:repeat(2,minmax(0,1fr))}}';document.head.appendChild(videoStyles);
 const paginationStyle=document.createElement('style');paginationStyle.textContent='.pagination{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;color:#77837b;font-size:10px}.pagination button:disabled{opacity:.45;cursor:not-allowed}@media(max-width:520px){.pagination{flex-wrap:wrap}.pagination span{order:-1;width:100%;text-align:center}}';document.head.appendChild(paginationStyle);
 const nichePagingStyle=document.createElement('style');nichePagingStyle.textContent='.niche-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.niche-more-wrap{display:flex;justify-content:center;padding:0 18px 18px}.niche-more-wrap button{font-size:10px}@media(max-width:900px){.niche-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:760px){.niche-grid{grid-template-columns:1fr}}';document.head.appendChild(nichePagingStyle);
 const onboardingStyle=document.createElement('style');onboardingStyle.textContent='body:not(.authenticated) .bottom-nav,body.onboarding .bottom-nav{display:none}.custom-niche-form{border-top:1px solid #edf0ed;padding:18px}.custom-niche-form>label{display:block;font-size:9px;font-weight:700;color:#77837b;margin-bottom:8px}.custom-niche-form>div{display:flex;gap:8px}.custom-niche-form input{flex:1;min-width:0;border:1px solid #e2e8e3;border-radius:8px;padding:10px;font-size:12px}.custom-niche-form .primary{font-size:10px}@media(max-width:560px){.custom-niche-form>div{flex-direction:column}.custom-niche-form .primary{width:100%}}';document.head.appendChild(onboardingStyle);
