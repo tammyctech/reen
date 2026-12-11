@@ -827,13 +827,15 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json({"error": "AI video generation needs GEMINI_API_KEY in the Reen backend environment."}, 503)
         with db() as connection:
             story = connection.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (story_id, identity["workspace_id"])).fetchone()
-            active = connection.execute("SELECT id FROM video_jobs WHERE story_id=? AND workspace_id=? AND status IN ('starting','running','assembling') ORDER BY created_at DESC LIMIT 1", (story_id, identity["workspace_id"])).fetchone()
+            active = connection.execute("SELECT * FROM video_jobs WHERE story_id=? AND workspace_id=? AND status IN ('starting','running','assembling') ORDER BY created_at DESC LIMIT 1", (story_id, identity["workspace_id"])).fetchone()
         if not story:
             return self.send_json({"error": "Story not found in this workspace."}, 404)
         if not story["voiceover_path"]:
             return self.send_json({"error": "Generate the ElevenLabs narration before creating the scene videos."}, 400)
         if active:
-            return self.send_json({"error": "A video for this story is already generating."}, 409)
+            response = video_job_response(active)
+            response["resumed"] = True
+            return self.send_json(response, 202)
         narration = extract_narration(story["script"] or "")
         if not narration:
             return self.send_json({"error": "Write a complete spoken narration before generating the video."}, 400)

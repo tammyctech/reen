@@ -223,13 +223,11 @@ async function generateFullVideo(){
       await refreshState(false);openStory(id);
       status=$('#mediaStatus');if($('#generateVideo'))$('#generateVideo').disabled=true;
     }
-    status.textContent='Calculating the Gemini scene count and cost…';
-    const estimate=await api('/api/video/estimate',{method:'POST',body:JSON.stringify({id,resolution:quality})});
-    const cost=`$${Number(estimate.estimate_usd).toFixed(2)} USD`;
-    status.textContent='Starting the first Gemini scene…';
+    status.textContent='Starting or resuming Gemini scenes…';
     const job=await api('/api/video/start',{method:'POST',body:JSON.stringify({id,resolution:quality})});
     localStorage.setItem(videoJobKey(id),job.id);
-    status.textContent=`Generating AI scenes… 0 of ${job.total} complete (estimate ${cost}). You can leave this tab open while Reen works.`;
+    const jobCost=`$${Number(job.estimate_usd).toFixed(2)} USD`;
+    status.textContent=`${job.resumed?'Resuming':'Generating'} AI scenes… ${job.done||0} of ${job.total} complete (estimate ${jobCost}). You can leave this tab open while Reen works.`;
     resumeVideoJob(id,job.id);
   }catch(error){status.textContent=error.message;toast(error.message)}
   finally{const running=Boolean(localStorage.getItem(videoJobKey(id)));if($('#generateVideo'))$('#generateVideo').disabled=running;if($('#generateVideo')&&running)$('#generateVideo').textContent='Generating…';if($('#saveProduction'))$('#saveProduction').disabled=running}
