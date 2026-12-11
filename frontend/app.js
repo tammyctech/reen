@@ -148,6 +148,7 @@ function openStory(id){
   const hasVideo=s.has_video,videoUrl=`/api/media/${id}/video`;
   const videoExt=(s.video_type||'video/mp4').includes('mp4')?'mp4':'webm';
   layout.innerHTML=`<div class="story-list">${app.stories.map(x=>`<button class="story-card ${x.id===id?'selected':''}" data-open="${x.id}"><span class="badge">${esc(x.status)}</span><strong>${esc(x.title)}</strong><small>${esc(x.format)}</small><span class="open-label">${x.id===id?'Currently open':'Open story →'}</span></button>`).join('')}<button class="smallbtn" id="addResearch">＋ Add a story from Discover</button></div><div class="panel editor"><div class="panel-head"><div><h2>Story workspace</h2><p>Niche: ${esc(app.settings.niche)} · Audience: ${esc(app.settings.audience)} · ${s.sources.length} research lead(s)</p></div><span class="badge">${esc(s.status)}</span></div><div class="editor-body"><label>WORKING TITLE<input id="editTitle" value="${esc(s.title)}"></label><div class="source-area"><div class="section-label">RESEARCH LEADS <span>${s.sources.length} attached</span></div>${sourceHtml||'<p class="muted">No sources attached. Find a story in Discover and attach its source before drafting.</p>'}</div><div class="section-label script-label">SCRIPT DRAFT <span>Editable · ${app.ai?'AI uses your niche and audience':'script provider needs setup'}</span></div><textarea id="scriptText" placeholder="Generate a script or paste a complete narration…">${esc(s.script)}</textarea><div class="editor-actions"><button class="secondary" id="saveScript">Save changes</button><button class="primary" id="makeDraft">✳ Generate story script</button></div><section class="video-build"><div class="section-label">AI VIDEO PREVIEW <span>Gemini scenes + ElevenLabs narration</span></div><p class="muted">Reen creates live-action scenes from the story, joins them into an MP4, and adds your saved narration. Review each scene as it finishes, then preview the complete video.</p><label class="voice-label">AI VIDEO QUALITY<select id="videoQuality"><option value="360p">360p · lower cost</option><option value="720p">720p · HD</option></select></label><div class="video-actions"><button class="primary" id="generateVideo">▶ Generate AI video</button></div><div id="mediaStatus" class="muted">${s.has_voiceover?'Voiceover ready. Generate AI scenes to build the video.':'Save a complete narration script, then generate the voiceover.'}</div><div id="scenePreviews"></div>${s.has_voiceover?`<audio id="voicePreview" controls preload="metadata" src="/api/media/${id}/voiceover"></audio>`:''}${hasVideo?`<video id="videoPreview" controls playsinline preload="metadata" src="${esc(videoUrl)}"></video><div class="video-actions"><a class="smallbtn download-link" href="${esc(videoUrl)}" download="Reen-${esc(s.title.replace(/[^A-Za-z0-9]+/g,'-'))}.${videoExt}">⬇ Download ${videoExt.toUpperCase()}</a><select id="youtubePrivacy" aria-label="YouTube video visibility"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select><button class="primary" id="publishYoutube" ${app.youtube?.connected?'':'disabled'} title="${app.youtube?.connected?'Upload this video to your connected channel':'Connect YouTube in Settings to publish'}">↑ Publish to YouTube</button></div><p class="muted">${app.youtube?.connected?'Choose visibility, then publish to '+esc(app.youtube.channel.channel_title)+'.':'Connect a YouTube channel in Settings to enable publishing.'}</p>`:''}</section><div class="schedule-inline"><label>PLAN PUBLISH DATE<input type="datetime-local" id="publishDate" value="${esc(toLocalInput(s.publish_at))}"></label><button class="smallbtn" id="scheduleStory">Save to calendar</button></div></div></div>`;
+  const cancelAllButton=document.createElement('button');cancelAllButton.type='button';cancelAllButton.className='secondary';cancelAllButton.textContent='■ Cancel all active video generations';cancelAllButton.onclick=cancelAllVideoJobs;$('.video-build .video-actions').append(cancelAllButton);
   const production=document.createElement('section');production.className='production-options';production.innerHTML=`<div class="section-label">CAST & VOICE STYLE <span>Used in narration and video scenes</span></div><div class="cast-options">${CAST_OPTIONS.map(c=>`<label><input type="checkbox" value="${esc(c)}" ${s.characters.includes(c)?'checked':''}><span>${esc(c)}</span></label>`).join('')}</div><label class="voice-label">VOICEOVER TYPE<select id="voiceStyle"><option value="documentary" ${s.voice_style==='documentary'?'selected':''}>Documentary · clear and steady</option><option value="warm" ${s.voice_style==='warm'?'selected':''}>Warm · conversational</option><option value="dramatic" ${s.voice_style==='dramatic'?'selected':''}>Dramatic · expressive</option></select></label><button class="smallbtn" id="saveProduction">Save cast & voice style</button>`;
   $('.video-build').before(production);
   layout.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>openStory(+b.dataset.open));
@@ -174,6 +175,21 @@ function videoNarration(text){
 const videoJobPolls = new Set();
 const videoJobKey = id => `reen-video-job-${id}`;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function cancelAllVideoJobs(){
+  const button=$('#cancelVideoJobs');if(button)button.disabled=true;
+  try{
+    const result=await api('/api/video/cancel-all',{method:'POST',body:JSON.stringify({})});
+    for(const id of result.story_ids||[])localStorage.removeItem(videoJobKey(id));
+    if(result.cancelled){
+      const extra=result.gemini_cancel_failures?` Gemini cancellation could not be confirmed for ${result.gemini_cancel_failures} scene(s).`:'';
+      if($('#mediaStatus'))$('#mediaStatus').textContent=`Cancelled ${result.cancelled} active video generation(s).${extra}`;
+      $('#scenePreviews')?.replaceChildren();
+      if($('#generateVideo')){$('#generateVideo').disabled=false;$('#generateVideo').textContent='▶ Generate AI video'}
+      if($('#saveProduction'))$('#saveProduction').disabled=false;
+    }else if($('#mediaStatus'))$('#mediaStatus').textContent='There are no active video generations to cancel.';
+  }catch(error){if($('#mediaStatus'))$('#mediaStatus').textContent=error.message;toast(error.message)}
+  finally{if($('#cancelVideoJobs'))$('#cancelVideoJobs').disabled=false}
+}
 function renderGeneratedScenes(job){
   const mount=$('#scenePreviews');if(!mount)return;
   for(const [index,src] of (job.scenes||[]).entries()){
@@ -199,9 +215,9 @@ async function resumeVideoJob(storyId, jobId){
         else if(job.status==='complete')$('#mediaStatus').textContent='AI video is ready. Watch it before downloading or publishing.';
         else $('#mediaStatus').textContent=`Generating AI scenes… ${job.done} of ${job.total} complete (${job.resolution}).`;
       }
-      if(job.status==='failed'){
+      if(job.status==='failed'||job.status==='cancelled'){
         localStorage.removeItem(videoJobKey(storyId));
-        throw Error(job.error||'AI video generation failed. You can start a new generation.');
+        throw Error(job.status==='cancelled'?'Video generation was cancelled.':job.error||'AI video generation failed. You can start a new generation.');
       }
       if(job.status==='complete'){
         localStorage.removeItem(videoJobKey(storyId));

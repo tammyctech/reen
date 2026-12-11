@@ -279,6 +279,17 @@ def gemini_interaction_result(api_key, interaction_id):
         raise GeminiTemporaryError("Gemini is temporarily unreachable. Reen will retry checking this scene shortly.") from error
 
 
+def gemini_cancel_interaction(api_key, interaction_id):
+    url = "https://generativelanguage.googleapis.com/v1beta/interactions/" + urllib.parse.quote(interaction_id, safe="") + ":cancel"
+    request = urllib.request.Request(url, data=b"", headers={"x-goog-api-key": api_key}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=15):
+            return True
+    except (urllib.error.HTTPError, urllib.error.URLError) as error:
+        print("[reen] Gemini scene cancellation was not confirmed:", interaction_id, repr(error))
+        return False
+
+
 def video_from_interaction(interaction):
     for step in interaction.get("steps", []):
         for content in step.get("content", []):
@@ -873,6 +884,29 @@ class Handler(SimpleHTTPRequestHandler):
             connection.execute("UPDATE video_jobs SET status='running',updated_at=? WHERE id=? AND workspace_id=?", (datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
         return self.send_json({"id": job_id, "status": "running", "done": 0, "total": len(scenes), "estimate_usd": estimate, "resolution": resolution}, 202)
 
+    def cancel_all_video_jobs(self, identity):
+        with db() as connection:
+            jobs = connection.execute("SELECT * FROM video_jobs WHERE workspace_id=? AND status IN ('starting','running','assembling')", (identity["workspace_id"],)).fetchall()
+        if not jobs:
+            return self.send_json({"cancelled": 0, "gemini_cancel_failures": 0, "story_ids": []})
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        now = datetime.now(timezone.utc).isoformat()
+        cancelled, failures, story_ids = 0, 0, []
+        for job in jobs:
+            with db() as connection:
+                result = connection.execute("UPDATE video_jobs SET status='cancelled',error='Cancelled by user.',updated_at=? WHERE id=? AND workspace_id=? AND status IN ('starting','running','assembling')", (now, job["id"], identity["workspace_id"]))
+            if getattr(result, "rowcount", 1) == 0:
+                continue
+            cancelled += 1
+            story_ids.append(job["story_id"])
+            if api_key:
+                for interaction_id in json.loads(job["interactions_json"] or "[]"):
+                    if not gemini_cancel_interaction(api_key, interaction_id): failures += 1
+            else:
+                failures += len(json.loads(job["interactions_json"] or "[]"))
+            cleanup_video_clips(job)
+        return self.send_json({"cancelled": cancelled, "gemini_cancel_failures": failures, "story_ids": story_ids})
+
     def gemini_scene_prompt(self, title, narration, cast, index, total):
         return ("Generate a cinematic live-action story scene for a YouTube documentary. Scene %d of %d. "
                 "Show real human characters physically acting out the narrated beat; natural movement, expressive faces, "
@@ -887,7 +921,7 @@ class Handler(SimpleHTTPRequestHandler):
             story = connection.execute("SELECT * FROM stories WHERE id=? AND workspace_id=?", (job["story_id"], identity["workspace_id"])).fetchone() if job else None
         if not job:
             return self.send_json({"error": "Video job not found."}, 404)
-        if job["status"] in ("complete", "failed"):
+        if job["status"] in ("complete", "failed", "cancelled"):
             return self.send_json(video_job_response(job))
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
@@ -1127,6 +1161,7 @@ class Handler(SimpleHTTPRequestHandler):
             identity = self.session_user()
             if not identity: return self.send_json({"error": "Please sign in."}, 401)
             workspace_id = identity["workspace_id"]
+            if path == "/api/video/cancel-all": return self.cancel_all_video_jobs(identity)
             if path == "/api/video/estimate":
                 story_id = int(data.get("id", 0))
                 resolution = str(data.get("resolution", "360p"))
