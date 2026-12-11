@@ -35,6 +35,7 @@ function showAuthenticated(me){
 }
 function setPage(name) {
   app.page=name; $('#crumb').textContent=name;
+  if(app.me&&name!=='Onboarding')window.trackReenPageView?.(name);
   try{if(name!=='Onboarding')sessionStorage.setItem('reen-current-page',name)}catch{}
   document.body.classList.toggle('onboarding',name==='Onboarding');
   document.querySelectorAll('.bottom-nav [data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===name));

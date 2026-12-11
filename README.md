@@ -55,6 +55,7 @@ Connect a Neon PostgreSQL database and a **private** Vercel Blob store to the pr
 - `ELEVENLABS_API_KEY` — optional, for voiceover generation.
 - `JSON2VIDEO_API_KEY` — required for video generation. Create an API key in the JSON2Video dashboard and store it as a backend environment variable. The account’s render credits and plan determine usage; free-tier output may include a watermark.
 - `RUNWAYML_API_SECRET` — required to generate live-action scene clips. Create a key in the Runway Developer Portal and store it as a backend environment variable. Runway API generations use account credits; current developer onboarding lists a $10 minimum credit purchase. Optionally set `RUNWAY_VIDEO_MODEL` (default `seedance2_5`).
+- `GA4_MEASUREMENT_ID` — optional Google Analytics 4 web stream ID (`G-…`). Reen exposes only this public identifier to its frontend; analytics tracks authenticated in-app page views without sending account emails or story content.
 - `ELEVENLABS_VOICE_ID` and `ELEVENLABS_MODEL` — optional voice settings.
 
 The API creates its PostgreSQL tables at startup. Never commit connection strings or service keys. After saving the Vercel settings, redeploy the project. Local development continues to use SQLite and the local media folder.

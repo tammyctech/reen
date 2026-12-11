@@ -1267,6 +1267,11 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/api/public-config":
+            measurement_id = os.environ.get("GA4_MEASUREMENT_ID", "")
+            if not re.fullmatch(r"G-[A-Z0-9]+", measurement_id):
+                measurement_id = ""
+            return self.send_json({"ga4_measurement_id": measurement_id})
         if path == "/api/youtube/connect":
             return self.youtube_connect_start()
         if path == "/api/youtube/callback":
@@ -1342,12 +1347,13 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if path == "/":
             path = "/index.html"
-        if path not in ("/index.html", "/app.js"):
+        if path not in ("/index.html", "/app.js", "/analytics.js", "/favicon.svg"):
             return self.send_error(404)
         file_path = FRONTEND_DIR / path.lstrip("/")
         raw = file_path.read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8" if path.endswith(".html") else "text/javascript; charset=utf-8")
+        content_type = {"/index.html": "text/html; charset=utf-8", "/app.js": "text/javascript; charset=utf-8", "/analytics.js": "text/javascript; charset=utf-8", "/favicon.svg": "image/svg+xml"}[path]
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
