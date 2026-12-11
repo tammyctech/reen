@@ -214,9 +214,6 @@ async function generateFullVideo(){
     status.textContent='Calculating the Gemini scene count and cost…';
     const estimate=await api('/api/video/estimate',{method:'POST',body:JSON.stringify({id,resolution:quality})});
     const cost=`$${Number(estimate.estimate_usd).toFixed(2)} USD`;
-    const minutes=Math.floor(estimate.duration/60),seconds=Math.round(estimate.duration%60);
-    const confirmed=window.confirm(`Generate ${estimate.clips} AI video scenes at ${quality} for about ${cost}? This covers ${minutes}m ${seconds}s of narration. Gemini charges your API account; retries may add cost.`);
-    if(!confirmed){status.textContent='Generation cancelled. No Gemini video clips were requested.';return}
     status.textContent='Starting the first Gemini scene…';
     const job=await api('/api/video/start',{method:'POST',body:JSON.stringify({id,resolution:quality})});
     localStorage.setItem(videoJobKey(id),job.id);
