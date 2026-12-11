@@ -291,7 +291,8 @@ def video_from_interaction(interaction):
 
 
 def video_job_response(job):
-    return {"id": job["id"], "status": job["status"], "done": len(json.loads(job["clips_json"] or "[]")), "total": len(json.loads(job["scenes_json"] or "[]")), "estimate_usd": job["estimate_usd"], "resolution": job["resolution"], "error": job["error"] or "", "video_url": "/api/media/%s/video" % job["story_id"] if job["status"] == "complete" else ""}
+    clips = json.loads(job["clips_json"] or "[]")
+    return {"id": job["id"], "status": job["status"], "done": len(clips), "total": len(json.loads(job["scenes_json"] or "[]")), "scenes": ["/api/video/jobs/%s/scenes/%d" % (job["id"], index + 1) for index in range(len(clips))], "estimate_usd": job["estimate_usd"], "resolution": job["resolution"], "error": job["error"] or "", "video_url": "/api/media/%s/video" % job["story_id"] if job["status"] == "complete" else ""}
 
 
 def cleanup_video_clips(job):
@@ -993,6 +994,27 @@ class Handler(SimpleHTTPRequestHandler):
             identity = self.session_user()
             if not identity: return self.send_json({"error": "Please sign in."}, 401)
             return self.advance_video_job(identity, job_match.group(1))
+        scene_match = re.fullmatch(r"/api/video/jobs/([0-9a-f-]{36})/scenes/(\d+)", path)
+        if scene_match:
+            identity = self.session_user()
+            if not identity: return self.send_json({"error": "Please sign in."}, 401)
+            job_id, scene_number = scene_match.group(1), int(scene_match.group(2))
+            with db() as connection:
+                job = connection.execute("SELECT story_id,clips_json FROM video_jobs WHERE id=? AND workspace_id=?", (job_id, identity["workspace_id"])).fetchone()
+            clips = json.loads(job["clips_json"] or "[]") if job else []
+            if not job or scene_number < 1 or scene_number > len(clips): return self.send_error(404)
+            try:
+                raw = media_read(clips[scene_number - 1])
+            except (FileNotFoundError, urllib.error.HTTPError):
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Content-Disposition", "inline; filename=reen-scene-%d.mp4" % scene_number)
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         media_match = re.fullmatch(r"/api/media/(\d+)/(voiceover|video)", path)
         if media_match:
             identity = self.session_user()
