@@ -195,7 +195,10 @@ async function resumeVideoJob(storyId, jobId){
         else if(job.status==='complete')$('#mediaStatus').textContent='AI video is ready. Watch it before downloading or publishing.';
         else $('#mediaStatus').textContent=`Generating AI scenes… ${job.done} of ${job.total} complete (${job.resolution}).`;
       }
-      if(job.status==='failed'){localStorage.removeItem(videoJobKey(storyId));throw Error(job.error||'AI video generation failed.')}
+      if(job.status==='failed'){
+        localStorage.removeItem(videoJobKey(storyId));
+        throw Error(job.error||'AI video generation failed. You can start a new generation.');
+      }
       if(job.status==='complete'){
         localStorage.removeItem(videoJobKey(storyId));
         await refreshState(false);
@@ -208,7 +211,13 @@ async function resumeVideoJob(storyId, jobId){
     toast(error.message);
     if(localStorage.getItem(videoJobKey(storyId))&&error.status!==401&&error.status!==404)setTimeout(()=>resumeVideoJob(storyId,jobId),15000);
     else localStorage.removeItem(videoJobKey(storyId));
-  }finally{videoJobPolls.delete(jobId)}
+  }finally{
+    videoJobPolls.delete(jobId);
+    if(app.current?.id===storyId&&!localStorage.getItem(videoJobKey(storyId))){
+      if($('#generateVideo')){$('#generateVideo').disabled=false;$('#generateVideo').textContent='▶ Generate AI video'}
+      if($('#saveProduction'))$('#saveProduction').disabled=false;
+    }
+  }
 }
 async function generateFullVideo(){
   const id=app.current.id,button=$('#generateVideo'),quality=$('#videoQuality')?.value||'360p';let status=$('#mediaStatus');
