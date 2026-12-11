@@ -873,8 +873,7 @@ class Handler(SimpleHTTPRequestHandler):
             connection.execute("UPDATE video_jobs SET status='running',updated_at=? WHERE id=? AND workspace_id=?", (datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
         return self.send_json({"id": job_id, "status": "running", "done": 0, "total": len(scenes), "estimate_usd": estimate, "resolution": resolution}, 202)
 
-    @staticmethod
-    def gemini_scene_prompt(title, narration, cast, index, total):
+    def gemini_scene_prompt(self, title, narration, cast, index, total):
         return ("Generate a cinematic live-action story scene for a YouTube documentary. Scene %d of %d. "
                 "Show real human characters physically acting out the narrated beat; natural movement, expressive faces, "
                 "period-appropriate clothing and setting when relevant, realistic documentary cinematography, restrained "
