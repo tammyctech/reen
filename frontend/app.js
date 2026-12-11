@@ -193,7 +193,7 @@ async function resumeVideoJob(storyId, jobId){
       if(app.current?.id===storyId&&$('#mediaStatus')){
         if(job.status==='assembling')$('#mediaStatus').textContent='All scenes are ready. Combining them with your narration into an MP4…';
         else if(job.status==='complete')$('#mediaStatus').textContent='AI video is ready. Watch it before downloading or publishing.';
-        else $('#mediaStatus').textContent=`Generating AI scenes… ${job.done} of ${job.total} complete (${job.resolution}, estimate $${Number(job.estimate_usd).toFixed(2)}).`;
+        else $('#mediaStatus').textContent=`Generating AI scenes… ${job.done} of ${job.total} complete (${job.resolution}).`;
       }
       if(job.status==='failed'){localStorage.removeItem(videoJobKey(storyId));throw Error(job.error||'AI video generation failed.')}
       if(job.status==='complete'){
@@ -226,8 +226,7 @@ async function generateFullVideo(){
     status.textContent='Starting or resuming Gemini scenes…';
     const job=await api('/api/video/start',{method:'POST',body:JSON.stringify({id,resolution:quality})});
     localStorage.setItem(videoJobKey(id),job.id);
-    const jobCost=`$${Number(job.estimate_usd).toFixed(2)} USD`;
-    status.textContent=`${job.resumed?'Resuming':'Generating'} AI scenes… ${job.done||0} of ${job.total} complete (estimate ${jobCost}). You can leave this tab open while Reen works.`;
+    status.textContent=`${job.resumed?'Resuming':'Generating'} AI scenes… ${job.done||0} of ${job.total} complete (${job.resolution}). You can leave this tab open while Reen works.`;
     resumeVideoJob(id,job.id);
   }catch(error){status.textContent=error.message;toast(error.message)}
   finally{const running=Boolean(localStorage.getItem(videoJobKey(id)));if($('#generateVideo'))$('#generateVideo').disabled=running;if($('#generateVideo')&&running)$('#generateVideo').textContent='Generating…';if($('#saveProduction'))$('#saveProduction').disabled=running}
