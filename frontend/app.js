@@ -176,7 +176,8 @@ async function resumeVideoJob(storyId, jobId){
   const status=$('#mediaStatus');
   try{
     while(true){
-      await pause(10000);
+      // Check frequently so finished Gemini scenes are picked up promptly.
+      await pause(3000);
       const job=await api(`/api/video/jobs/${encodeURIComponent(jobId)}`);
       if(app.current?.id===storyId&&$('#mediaStatus')){
         if(job.status==='assembling')$('#mediaStatus').textContent='All scenes are ready. Combining them with your narration into an MP4…';
