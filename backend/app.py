@@ -82,6 +82,30 @@ def is_postgres():
     return bool(os.environ.get("DATABASE_URL"))
 
 
+def script_ai_config():
+    """Return the configured script provider, using OpenRouter by default."""
+    provider = os.environ.get("REEN_SCRIPT_PROVIDER", "openrouter").strip().lower()
+    if provider == "openrouter":
+        return {
+            "provider": provider,
+            "key": os.environ.get("OPENROUTER_API_KEY", "").strip(),
+            "model": os.environ.get("REEN_OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free").strip(),
+            "url": "https://openrouter.ai/api/v1/responses",
+        }
+    if provider == "openai":
+        return {
+            "provider": provider,
+            "key": os.environ.get("OPENAI_API_KEY", "").strip(),
+            "model": os.environ.get("OPENAI_MODEL", "gpt-6.2-sol").strip(),
+            "url": "https://api.openai.com/v1/responses",
+        }
+    return {"provider": provider, "key": "", "model": "", "url": ""}
+
+
+def script_ai_enabled():
+    return bool(script_ai_config()["key"])
+
+
 def init_db():
     with db() as c:
         if os.environ.get("DATABASE_URL"):
@@ -1300,7 +1324,7 @@ class Handler(SimpleHTTPRequestHandler):
             with db() as c:
                 stories = [story_dict(r) for r in c.execute("SELECT * FROM stories WHERE workspace_id=? ORDER BY updated_at DESC", (identity["workspace_id"],))]
             profile = settings_dict(identity["workspace_id"])
-            return self.send_json({"me": {"email": identity["email"], "workspace": identity["workspace_name"], "role": identity["role"]}, "settings": profile, "onboarding_complete": True, "stories": stories, "ai_enabled": bool(os.environ.get("OPENAI_API_KEY"))})
+            return self.send_json({"me": {"email": identity["email"], "workspace": identity["workspace_name"], "role": identity["role"]}, "settings": profile, "onboarding_complete": True, "stories": stories, "ai_enabled": script_ai_enabled()})
         if path == "/api/me":
             identity = self.session_user()
             if not identity: return self.send_json({"error": "Please sign in."}, 401)
@@ -1572,7 +1596,7 @@ class Handler(SimpleHTTPRequestHandler):
                     c.execute("UPDATE stories SET script=?,status='In review',voiceover_path='',video_path='',updated_at=? WHERE id=? AND workspace_id=?", (text, now, int(story["id"]),workspace_id))
                 media_delete(owned["voiceover_path"])
                 media_delete(owned["video_path"])
-                return self.send_json({"script": text, "ai_enabled": bool(os.environ.get("OPENAI_API_KEY"))})
+                return self.send_json({"script": text, "ai_enabled": script_ai_enabled()})
             if path == "/api/schedule":
                 sid = int(data.get("id", 0)); when = str(data.get("publish_at", ""))[:40]
                 with db() as c:
@@ -1646,16 +1670,32 @@ class Handler(SimpleHTTPRequestHandler):
             "RESEARCH LEADS (unverified; they are not proof):\n" + source_text + "\n\n"
             "Return these sections exactly: WORKING TITLE; NICHE-SPECIFIC ANGLE; VIDEO SCRIPT — NARRATION ONLY; the complete spoken narration; END NARRATION; FACT-CHECK NOTES (NOT NARRATED). Inside narration delimiters write spoken words only: never add speaker cues such as 'Narrator says:' or 'Narrator:', headings, stage directions, or fact-check notes. Match the requested runtime as closely as the format allows. Cite relevant source URLs in fact-check notes, not in spoken narration. Never invent facts, dates, quotes, or source details. Mark uncertain claims for verification. Do not copy or closely paraphrase source wording. Add original context and commentary."
         )
-        key = os.environ.get("OPENAI_API_KEY")
-        if not key:
-            raise RuntimeError("Script generation is not configured. Add OPENAI_API_KEY to the Reen backend and restart the server.")
-        model = os.environ.get("OPENAI_MODEL", "gpt-6.2-sol")
-        body = json.dumps({"model": model, "input": prompt}).encode()
-        req = urllib.request.Request("https://api.openai.com/v1/responses", data=body, headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"}, method="POST")
+        ai = script_ai_config()
+        if not ai["key"]:
+            key_name = "OPENROUTER_API_KEY" if ai["provider"] == "openrouter" else "OPENAI_API_KEY"
+            raise RuntimeError("Script generation is not configured. Add %s to the Reen backend environment." % key_name)
+        if ai["provider"] not in ("openrouter", "openai"):
+            raise RuntimeError("Unsupported REEN_SCRIPT_PROVIDER. Choose openrouter or openai.")
+        body = json.dumps({"model": ai["model"], "input": prompt, "store": False}).encode()
+        headers = {"Authorization": "Bearer " + ai["key"], "Content-Type": "application/json"}
+        if ai["provider"] == "openrouter":
+            headers["X-Title"] = "Reen Script Writer"
+        req = urllib.request.Request(ai["url"], data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=90) as resp: result = json.loads(resp.read())
         except urllib.error.HTTPError as e:
-            raise RuntimeError("OpenAI request failed (HTTP " + str(e.code) + "). Check the API key, model, and billing access.")
+            detail = e.read().decode("utf-8", "replace")
+            try:
+                message = json.loads(detail).get("error", {}).get("message", "")
+            except (json.JSONDecodeError, AttributeError):
+                message = ""
+            if e.code in (401, 403):
+                message = ai["provider"].title() + " rejected the API key or model. Check the key and model access."
+            elif e.code == 429:
+                message = ai["provider"].title() + " usage limit reached. Check your account limits or try again shortly."
+            raise RuntimeError(message or (ai["provider"].title() + " request failed (HTTP " + str(e.code) + ")."))
+        except (urllib.error.URLError, TimeoutError):
+            raise RuntimeError("Could not reach " + ai["provider"].title() + ". Check the backend network and try again.")
         out = []
         for item in result.get("output", []):
             for part in item.get("content", []):
