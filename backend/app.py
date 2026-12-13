@@ -1077,10 +1077,18 @@ class Handler(SimpleHTTPRequestHandler):
             cast = json.loads(story["characters_json"] or "[]")
             prompt = runway_scene_prompt(story["title"], scenes[0]["text"], cast, 1, len(scenes))
             task_id = runway_start_scene(prompt)
-        except RuntimeError as error:
+        except Exception as error:
+            error_text = str(error)
+            print("[reen] Runway scene submission failed:", repr(error))
+            if "not have enough credits" in error_text.lower() or "insufficient credits" in error_text.lower():
+                message = "Runway has insufficient API credits. Add credits to the Developer Portal project used by RUNWAYML_API_SECRET, then start a new generation."
+                status = 402
+            else:
+                message = "Runway could not start scene generation. Check the Runway API key, project credits, and Runtime Logs."
+                status = 502
             with db() as connection:
-                connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=?", (str(error)[:600], datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
-            return self.send_json({"error": str(error)}, 502)
+                connection.execute("UPDATE video_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND workspace_id=?", (message, datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
+            return self.send_json({"error": message}, status)
         with db() as connection:
             connection.execute("UPDATE video_jobs SET status='running',interactions_json=?,updated_at=? WHERE id=? AND workspace_id=?", (json.dumps([{"task_id": task_id}]), datetime.now(timezone.utc).isoformat(), job_id, identity["workspace_id"]))
         return self.send_json({"id": job_id, "status": "running", "done": 0, "total": len(scenes), "resolution": resolution, "provider": "runway_json2video"}, 202)
