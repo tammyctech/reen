@@ -174,7 +174,7 @@ function videoNarration(text){
   const narration=m?m[1]:text;
   const speakerLabel=/^\s*(?:\*\*)?(?:narrator|voice[- ]?over|voiceover|host|speaker|storyteller|historian|investigator|local\s+witness|local\s+guide|story\s+subject)(?:\*\*)?(?:\s+(?:says|speaks|reads)\b\s*[:,—–-]?\s*|\s*[:,—–-]\s*)/i;
   const spoken=narration.split(/\r?\n/).map(line=>line.replace(/^\s*(?:[-*•]\s+|\d+[.)]\s+)/,'').replace(/^\s*#{1,6}\s*/,'').replace(speakerLabel,'').trim()).filter(Boolean).join('\n');
-  if(text.trim().toUpperCase().startsWith('WORKING TITLE'))return '';
+  if(!m&&text.trim().toUpperCase().startsWith('WORKING TITLE'))return '';
   return spoken;
 }
 const videoJobPolls = new Set();
