@@ -556,6 +556,26 @@ def extract_narration(script):
     return "\n".join(spoken_lines).strip()
 
 
+def narration_word_count(script):
+    return len(re.findall(r"\b[\w’'-]+\b", extract_narration(script), re.UNICODE))
+
+
+def minimum_narration_words(video_format):
+    text = str(video_format or "").lower()
+    minute_range = re.search(r"(\d+)\s*(?:-|–|—|to)\s*(\d+)\s*(?:minutes?|mins?)", text)
+    if minute_range:
+        return max(40, int(minute_range.group(1)) * 100)
+    minutes = re.search(r"(\d+)\s*(?:minutes?|mins?)", text)
+    if minutes:
+        return max(40, int(minutes.group(1)) * 100)
+    seconds = re.search(r"(\d+)\s*(?:seconds?|secs?)", text)
+    if seconds:
+        return max(40, int(seconds.group(1)) * 2)
+    if "short" in text:
+        return 50
+    return 250
+
+
 def password_hash(password):
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_ITERATIONS)
@@ -1032,8 +1052,9 @@ class Handler(SimpleHTTPRequestHandler):
             response["resumed"] = True
             return self.send_json(response, 202)
         narration = extract_narration(story["script"] or "")
-        if not narration:
-            return self.send_json({"error": "Write a complete spoken narration before generating the video."}, 400)
+        minimum_words = minimum_narration_words(story["format"])
+        if not narration or narration_word_count(story["script"] or "") < minimum_words:
+            return self.send_json({"error": "Write the complete spoken story before generating video. This %s format needs at least %d spoken words; an outline or a few lines is not enough." % (story["format"], minimum_words)}, 400)
         try:
             duration = audio_duration(media_read(story["voiceover_path"]))
         except RuntimeError as error:
@@ -1515,7 +1536,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if active_job: return self.send_json({"error": "Wait for the current AI video job to finish before replacing its narration."}, 409)
                 story = story_dict(row)
                 script = extract_narration(story.get("script", ""))
-                if not script: return self.send_json({"error": "This is still an outline. Add a complete spoken narration to the script before generating voiceover."}, 400)
+                minimum_words = minimum_narration_words(row["format"])
+                if not script or len(re.findall(r"\b[\w’'-]+\b", script, re.UNICODE)) < minimum_words: return self.send_json({"error": "Write the complete spoken story before generating voiceover. This %s format needs at least %d spoken words; an outline or a few lines is not enough." % (row["format"], minimum_words)}, 400)
                 if len(script) > 40000: return self.send_json({"error": "The script is longer than the voice service supports. Shorten it before generating narration."}, 400)
                 api_key = os.environ.get("ELEVENLABS_API_KEY")
                 if not api_key: return self.send_json({"error": "Voice generation needs an ELEVENLABS_API_KEY on the Reen server."}, 503)
@@ -1668,7 +1690,7 @@ class Handler(SimpleHTTPRequestHandler):
             "SELECTED CHARACTERS / ROLES: " + character_line + "\n"
             "First establish why this particular story matters to this niche and audience. Make that connection clear in the hook, framing, examples, and takeaway; do not merely mention the niche in the introduction. If the topic or sources do not meaningfully fit the niche, say so and suggest a better niche-relevant angle instead of forcing a connection. Use an engaging but accurate narrative voice suited to the audience and format.\n\n"
             "RESEARCH LEADS (unverified; they are not proof):\n" + source_text + "\n\n"
-            "Return these sections exactly: WORKING TITLE; NICHE-SPECIFIC ANGLE; VIDEO SCRIPT — NARRATION ONLY; the complete spoken narration; END NARRATION; FACT-CHECK NOTES (NOT NARRATED). Inside narration delimiters write spoken words only: never add speaker cues such as 'Narrator says:' or 'Narrator:', headings, stage directions, or fact-check notes. Match the requested runtime as closely as the format allows. Cite relevant source URLs in fact-check notes, not in spoken narration. Never invent facts, dates, quotes, or source details. Mark uncertain claims for verification. Do not copy or closely paraphrase source wording. Add original context and commentary."
+            "Return these sections exactly: WORKING TITLE; NICHE-SPECIFIC ANGLE; VIDEO SCRIPT — NARRATION ONLY; the complete spoken narration; END NARRATION; FACT-CHECK NOTES (NOT NARRATED). Write the entire story word for word from opening hook through its conclusion. For a 6–8 minute format, provide at least 600 spoken words and aim for the full requested runtime. A summary, outline, beat list, teaser, or placeholder is not a script and is unacceptable. Inside narration delimiters write spoken words only: never add speaker cues such as 'Narrator says:' or 'Narrator:', headings, stage directions, or fact-check notes. Match the requested runtime as closely as the format allows. Cite relevant source URLs in fact-check notes, not in spoken narration. Never invent facts, dates, quotes, or source details. Mark uncertain claims for verification. Do not copy or closely paraphrase source wording. Add original context and commentary."
         )
         ai = script_ai_config()
         if not ai["key"]:
@@ -1700,7 +1722,13 @@ class Handler(SimpleHTTPRequestHandler):
         for item in result.get("output", []):
             for part in item.get("content", []):
                 if part.get("type") == "output_text": out.append(part.get("text", ""))
-        return "\n".join(out).strip() or "Draft generation returned no text. Try again."
+        draft = "\n".join(out).strip()
+        if not draft:
+            raise RuntimeError("The script provider returned no text. Please try generating the story again.")
+        minimum_words = minimum_narration_words(video_format)
+        if narration_word_count(draft) < minimum_words:
+            raise RuntimeError("The script provider returned an outline or an incomplete narration (%d spoken words; %d required for %s). Generate the full spoken story again before making a video." % (narration_word_count(draft), minimum_words, video_format))
+        return draft
 
 
 if __name__ == "__main__":
