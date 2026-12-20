@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">Reen creator workspace</title>
+  <desc id="desc">Reen creator workspace branding on a dark green background.</desc>
+  <rect width="1200" height="630" fill="#17221e"/>
+  <rect x="78" y="78" width="78" height="78" rx="24" fill="#d8f078"/>
+  <path d="M103 134V101h11v7c3-5 7-8 14-8h3v11h-4c-8 0-12 4-12 12v11z" fill="#253329"/>
+  <text x="178" y="142" fill="#fff" font-family="Arial,sans-serif" font-size="72" font-weight="700">reen</text>
+</svg>

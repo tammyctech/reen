@@ -1412,12 +1412,12 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if path == "/":
             path = "/index.html"
-        if path not in ("/index.html", "/app.js", "/analytics.js", "/favicon.svg"):
+        if path not in ("/index.html", "/app.js", "/analytics.js", "/favicon.svg", "/og-image.svg", "/sitemap.xml", "/robots.txt"):
             return self.send_error(404)
         file_path = FRONTEND_DIR / path.lstrip("/")
         raw = file_path.read_bytes()
         self.send_response(200)
-        content_type = {"/index.html": "text/html; charset=utf-8", "/app.js": "text/javascript; charset=utf-8", "/analytics.js": "text/javascript; charset=utf-8", "/favicon.svg": "image/svg+xml"}[path]
+        content_type = {"/index.html": "text/html; charset=utf-8", "/app.js": "text/javascript; charset=utf-8", "/analytics.js": "text/javascript; charset=utf-8", "/favicon.svg": "image/svg+xml", "/og-image.svg": "image/svg+xml", "/sitemap.xml": "application/xml; charset=utf-8", "/robots.txt": "text/plain; charset=utf-8"}[path]
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")

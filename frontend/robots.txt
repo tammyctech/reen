@@ -1,0 +1,13 @@
+User-agent: Googlebot
+Allow: /
+Disallow: /admin
+Disallow: /private
+Disallow: /api/
+
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /private
+Disallow: /api/
+
+Sitemap: https://reenstudios.vercel.app/sitemap.xml
